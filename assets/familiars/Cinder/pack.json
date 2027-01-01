@@ -1,0 +1,19 @@
+{
+  "name": "Cinder",
+  "accent": "#FF6444",
+  "states": [
+    "Ready",
+    "Homing",
+    "Probing",
+    "Leveling",
+    "Nozzle",
+    "Bed",
+    "Printing",
+    "Paused",
+    "Complete",
+    "Canceled",
+    "Error",
+    "Offline"
+  ],
+  "format": 1
+}

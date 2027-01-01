@@ -1,0 +1,19 @@
+{
+  "name": "Aether",
+  "accent": "#37DCFF",
+  "states": [
+    "Ready",
+    "Homing",
+    "Probing",
+    "Leveling",
+    "Nozzle",
+    "Bed",
+    "Printing",
+    "Paused",
+    "Complete",
+    "Canceled",
+    "Error",
+    "Offline"
+  ],
+  "format": 1
+}

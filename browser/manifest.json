@@ -1,0 +1,7 @@
+{
+ "manifest_version":3,"name":"Times Gate Studio signals","version":"1.0.0",
+ "description":"Local activity only for ChatGPT and Claude.",
+ "permissions":["nativeMessaging"],
+ "background":{"service_worker":"bridge.js"},
+ "content_scripts":[{"matches":["https://chatgpt.com/*","https://claude.ai/*"],"js":["activity.js"]}]
+}
