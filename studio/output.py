@@ -1,6 +1,8 @@
 import time
 from PIL import ImageColor
-from .hud import render
+from functools import partial
+from .panel_cache import PanelCache
+from .hud import render  # Historical simulator and regression entry point.
 from .core import night
 from .device import encode,full_gif
 
@@ -39,59 +41,60 @@ def moving_panels(images):
     return tuple(ids)
 
 
-def payload(layout,cfg,now,hour,simulated=False):
-    """Render finite, looping frames. Device downloads stay independent of GIF FPS."""
-    from .planner import finalize
-    layout=finalize(layout,cfg,now,0)
-    animated=cfg['intensity']>0 and cfg['theme']!='Quiet'
-    cast=cfg.get('familiars') and 'Printing' in layout.slots and not layout.override
+def animation_plan(layout,cfg,simulated=False):
+    """Select timelines before painting. A sequence of one always means a still."""
+    from .familiars import identity
+    active=cfg['intensity']>0 and cfg['theme']!='Quiet'
+    cast=bool(cfg.get('familiars') and 'Printing' in layout.slots and not layout.override)
     if cast and not (simulated or cfg.get('familiar_live')):
         cfg=dict(cfg,familiars={})
         cast=False
-    frames=[render(layout,cfg,now,0)]
-    if not animated:
-        return [encode([card]) for card in frames[0]],*presentation(layout,cfg,hour)
-    for i in range(1,4):frames.append(render(layout,cfg,now,i/4))
-    native={}
-    still=set()
-    if cast:
-        from .familiars import identity
-        rows=layout.groups['Printing']
-        if any(identity(row.name,cfg,row.data) for row in rows):
-            delays=frame_delays(cfg['familiar_fps'])
-            ids=[i for i,c in enumerate(layout.slots) if c=='Printing']
-            for i in ids:
-                role=layout.cards[i].role
-                if role in ('portrait','diagnosis'):native[i]=[frames[0][i]]
-                else:still.add(i)
-            for j in range(1,len(delays)):
-                if j*4%len(delays)==0:
-                    poses=[frames[j*4//len(delays)][i] for i in ids]
-                else:poses=render(layout,cfg,now,j/len(delays),printer_only=True)
-                for i,img in zip(ids,poses):
-                    if i in native:native[i].append(img)
-    gifs=[]
-    for i,col in enumerate(zip(*frames)):
-        if layout.cards[i].role=='snapshot':gifs.append(encode([col[0]]))
-        elif i in native:gifs.append(full_gif(native[i],delays))
-        elif i in still or (cast and not simulated and layout.slots[i]!='Printing'):gifs.append(encode([col[0]]))
-        elif layout.slots[i]=='Printing':
-            gifs.append(full_gif(col,max(120,int(1000/cfg['fps']))))
-        else:gifs.append(encode(col,max(120,int(1000/cfg['fps']))))
+    actors=cast and any(identity(x.name,cfg,x.data) for x in layout.groups['Printing'])
+    lengths=[]
+    for c in layout.cards:
+        if not active or c.role=='snapshot':count=1
+        elif actors and c.cat=='Printing':
+            count=2*cfg['familiar_fps'] if c.role in ('portrait','diagnosis') else 1
+        elif cast and not simulated and c.cat!='Printing':count=1
+        else:count=4
+        lengths.append(count)
+
     if '_trial' in cfg and not simulated and not layout.override:
-        prior,cap=cfg['_trial']
-        actual=moving_panels(gifs)
-        # Retain recovered positions. Introduce at most one additional moving LCD.
-        keep=[i for i in prior if i in actual]
-        fresh=[i for i in actual if i not in keep]
-        keep=set(keep[:cap]+fresh[:min(1,max(0,cap-len(keep)))])
-        for i in actual:
-            if i not in keep:gifs[i]=encode([frames[0][i]])
-    return gifs,*presentation(layout,cfg,hour)
+        previous,limit=cfg['_trial']
+        candidates=[i for i,n in enumerate(lengths) if n>1]
+        keep=list(dict.fromkeys(i for i in previous if i in candidates))[:limit]
+        if len(keep)<limit:
+            fresh=next((i for i in candidates if i not in keep),None)
+            if fresh is not None:keep.append(fresh)
+        lengths=[n if i in keep else 1 for i,n in enumerate(lengths)]
+    return cfg,lengths
+
+
+def payload(layout,cfg,now,hour,simulated=False,cache=None):
+    """Render only permitted native timelines. The delivery owner retains the cache."""
+    from .planner import finalize
+    layout=finalize(layout,cfg,now,0)
+    cfg,lengths=animation_plan(layout,cfg,simulated)
+    if cache is None:cache=PanelCache()
+    cache.prepare(layout,cfg,now)
+    blobs=[]
+    for i,count in enumerate(lengths):
+        printer=layout.cards[i].cat=='Printing'
+        duration=max(120,int(1000/cfg['fps'])) if count>1 else 250
+        native=count>1 and printer and count==2*cfg['familiar_fps']
+        def produce():
+            frames=[cache.picture(layout,cfg,now,i,j/count) for j in range(count)]
+            if native:return full_gif(frames,frame_delays(cfg['familiar_fps']))
+            if printer and count>1:return full_gif(frames,duration)
+            return encode(frames,duration)
+        blobs.append(cache.stream(i,(count,duration,native),produce))
+    return blobs,*presentation(layout,cfg,hour)
+
 
 class Delivery:
     """UI-thread generation owner. Only complete, current batches enter the mailbox."""
     def __init__(self):
+        self.cache=PanelCache()
         self.pending=None
         self.signature=None
         self.refresh_at=0
@@ -125,6 +128,6 @@ class Delivery:
             if 0<cap<5 and not layout.override:options=dict(cfg,_trial=(mode.animated,cap))
             # Source images, sensor histories and card selections belong to this batch.
             batch=replace(layout,slots=tuple(layout.slots))
-            future=encoder.submit(payload,batch,freeze(options),now,hour)
+            future=encoder.submit(partial(payload,cache=self.cache),batch,freeze(options),now,hour)
             self.pending=(version,future,batch.cards)
             self.refresh_at=now+period

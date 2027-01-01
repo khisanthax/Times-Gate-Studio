@@ -5,7 +5,8 @@ from PySide6.QtWidgets import *
 from . import widgets
 from .core import *
 from .runtime import Live
-from .hud import render
+from dataclasses import replace
+from .hud import render  # Public native renderer used by external simulation tools.
 from .device import Link
 from .output import presentation,Delivery
 from .style import SHEET
@@ -61,6 +62,17 @@ class Studio(QMainWindow):
         self.exiting=False
         self.record=None
         self.last_frame=-1
+        from .panel_cache import PanelCache
+        self.preview=PanelCache(preview=True)
+        self.frames=[]
+        self.display_keys=[None]*5
+        self.plan_key=None
+        self.label_key=None
+        self.record_epoch=None
+        self.plan_until=0
+        self.list_keys={}
+        self.row_key=None
+        self.bar_key=None
         self.delta=0
         self.simulating=True
         self.demo_name=list(cases)[-1]
@@ -435,46 +447,29 @@ class Studio(QMainWindow):
         now=self.now()
         eng=self.engine
         cfg=eng.cfg
-        moving=any(item.cat=='Printing' for item in eng.jobs.values()) and cfg['familiars']
-        rate=(max(cfg['fps'],cfg['familiar_fps']) if moving else cfg['fps']) if self.isVisible() and not self.isMinimized() else 1
-        if 0<=now-self.last_frame<1/rate:return
-        self.last_frame=now
+        # Input and receipts have their own clocks. Qt visibility cannot stall either.
         if not self.simulating:eng.pulse(now)
         elif self.demo_name=='Restart' and not getattr(eng,'rehydrated',False):
             eng.rehydrated=True
             for x in eng.jobs.values():x.data.pop('intro',None)
         elif self.demo_name=='Alt-Tab' and now>=cfg['timing']['grace']:eng.drop('Gaming:Diablo IV')
-        if self.simulating and self.demo_name=='Alt-Tab' and now<cfg['timing']['grace']:
-            self.elapsed.setToolTip('Game retains its slots during the grace period.')
         sending=bool(not self.simulating and self.connected() and not self.link.halt.is_set())
         eng.output_mode(sending)
-        if sending:self.link.drain(eng)
-        layout=eng.layout(now)
+        if sending:
+            self.link.drain(eng)
+            # Wait for the failed connection to reopen before applying the smaller
+            # reconnect budget. Notices can arrive throughout the outage.
+            if not self.link.blocked and self.link.recovery.failures!=getattr(self,'link_faults',0):
+                self.link_faults=self.link.recovery.failures
+                if self.link_faults:
+                    eng.rejoined=True
+                    eng.epoch+=1
+        else:self.link_faults=0
+        layout=self.current_plan(eng,now)
         hour=23 if self.simulating and self.demo_name=='Night mode' else time.localtime().tm_hour
-        level,_=presentation(layout,cfg,hour)
-        phase=(int(now*cfg['fps'])%cfg['fps'])/cfg['fps']
-        if 'Printing' in layout.slots and cfg['familiars']:
-            hz=cfg['familiar_fps']
-            phase=(int(now*hz)%(2*hz))/(2*hz) if cfg['intensity'] and cfg['theme']!='Quiet' else 0
-        self.frames=render(layout,cfg,now,phase)
-        for i,(w,im,c) in enumerate(zip(self.images,self.frames,layout.slots)):
-            w.setPixmap(pix(im,min(max(w.width()-6,110),206)))
-            self.names[i].setText('0'+str(i+1)+'   /   '+c+' · '+layout.cards[i].role)
-        self.rgb.setText('●   '+str(level)+'%')
-        self.rgb.setStyleSheet('color:'+layout.color+';font-weight:bold')
-        if self.simulating:
-            self.elapsed.setText('Simulation    '+str(int(now))+'s   ·   '+str(len(eng.jobs))+' sources')
-        else:
-            enabled=[n for n,s in cfg['services'].items() if s.get('enabled')]
-            online=sum(eng.status.get(n,'').startswith('Connected') for n in enabled)
-            self.elapsed.setText(f'Live inputs    {online} / {len(enabled)} connected')
-        status='Display offline' if self.simulating and self.demo_name=='Display offline' else self.link.status
-        self.status.setText(status+'    /    '+str(self.link.downloads)+' downloads' if self.link.sent else status)
-        self.status.setToolTip('Last link failure: '+self.link.recovery.last_error if self.link.recovery.last_error else '')
-        if self.simulating and self.demo_name=='Display offline':
-            self.status.setText('Simulated link loss  ·  preview continues')
-        self.output.setText('Disconnect' if self.connected() else 'Retry restore' if self.link.restore else 'Display setup' if self.simulating else 'Connect display')
-        self.sidebar.setText(('Preview only' if self.simulating else status)+'\nVersion  0.11.1')
+        if sending:
+            self.delivery.tick(eng,self.link,self.encoder,layout,cfg,now,hour)
+        elif self.delivery.signature is not None:self.delivery=Delivery()
         if self.probing and self.probing.done():
             try:
                 info=self.probing.result()
@@ -482,13 +477,108 @@ class Studio(QMainWindow):
                 else:self.device_info.setText('Five screens · preset '+str(info[0][0][0])+' · brightness '+str(info[0][0][1])+'% · RGB '+str(info[1]['Brightness'])+'%')
             except (Exception,SystemExit):self.device_info.setText('No readback. Check LAN address and saved key.')
             self.probing=None
-        if sending:
-            self.delivery.tick(eng,self.link,self.encoder,layout,cfg,now,hour)
-        else:self.delivery=Delivery()
+        showing=self.isVisible() and not self.isMinimized()
+        if not showing:
+            if self.frames:
+                self.frames=[]
+                self.display_keys=[None]*5
+                self.preview.clear()
+            self.last_frame=-1
+            return
+        if self.demo_name=='Alt-Tab' and self.simulating and not self.elapsed.toolTip():
+            self.elapsed.setToolTip('Game retains its slots during the grace period.')
+        if self.images[0].isVisible():
+            self.draw_preview(layout,cfg,now)
+        self.update_labels(eng,layout,cfg,now,hour)
+
+    def current_plan(self,eng,now):
+        """Reuse only a settled choice until inputs or an eligibility boundary change."""
+        lease=eng.overlay
+        signal=(eng,eng.epoch,eng.revision,eng.physical,lease.serial,lease.release_at,
+                lease.restore,lease.active is not None,id(eng.cfg))
+        if self.plan_key==signal and self.planned_at<=now<self.plan_until:
+            return replace(self.plan,wall=time.time())
+        layout=eng.layout(now)
+        self.planned_at=now
+        self.plan_key=signal
+        self.plan=layout
+        times=[now+1,eng.next_turn,eng.next_category,eng.changed+eng.cfg['timing']['hold'],
+               lease.release_at,lease.until]
+        if eng.fault_focus:
+            from .output import output_period
+            period=max(1,eng.cfg['timing']['rotate'],output_period(eng.cfg) if eng.physical else 0)
+            times.append(eng.fault_at+(int((now-eng.fault_at)//period)+1)*period)
+        for x in eng.jobs.values():
+            times.extend((x.until,x.data.get('intro'),x.data.get('attention_until'),x.data.get('back_until')))
+        # Unsent receipts can outlive a source row. Respect its deadline as well.
+        for token,x in eng.tickets.items():
+            if token in eng.received:times.append(x.until)
+            elif not eng.protected_notice(x):
+                times.append(x.data.get('_queued',x.since)+eng.MAX_WAIT)
+        self.plan_until=min(t for t in times if t and t>now)
+        return layout
+
+    def draw_preview(self,layout,cfg,now):
+        hz=cfg['fps']
+        cast='Printing' in layout.slots and cfg['familiars']
+        if cast:hz=cfg['familiar_fps']
+        rate=max(cfg['fps'],hz)
+        if (self.record and self.last_frame>=0 and int(now*rate)==int(self.last_frame*rate)
+                and getattr(self,'preview_epoch',None)==self.plan_key):return
+        self.preview_epoch=self.plan_key
+        self.last_frame=now
+        period=hz*(2 if cast else 1)
+        phase=(int(now*hz)%period)/period
+        if not cfg['intensity'] or cfg['theme']=='Quiet':phase=0
+        panels=self.preview
+        panels.prepare(layout,cfg,now)
+        frames=[]
+        for i,(w,card) in enumerate(zip(self.images,layout.cards)):
+            at=0 if card.role=='snapshot' else phase
+            img=panels.picture(layout,cfg,now,i,at)
+            frames.append(img)
+            width=min(max(w.width()-6,110),206)
+            key=(panels.keys[i],at,width)
+            if key!=self.display_keys[i]:
+                w.setPixmap(pix(img,width))
+                self.display_keys[i]=key
+            self.assign_text(self.names[i],'0'+str(i+1)+'   /   '+card.cat+' · '+card.role)
+        self.frames=frames
+
+    @staticmethod
+    def assign_text(widget,value):
+        if widget.text()!=value:widget.setText(value)
+
+    def update_labels(self,eng,layout,cfg,now,hour):
+        state_key=(self.link.status,self.link.downloads,self.link.sent,self.link.restore,self.link.recovery.last_error)
+        update=(eng,self.plan_key,tuple(layout.slots),layout.color,int(now),self.width(),state_key,hour)
+        if self.record and self.label_key==update:return
+        self.label_key=update
+        level,_=presentation(layout,cfg,hour)
+        self.assign_text(self.rgb,'●   '+str(level)+'%')
+        style='color:'+layout.color+';font-weight:bold'
+        if self.rgb.styleSheet()!=style:self.rgb.setStyleSheet(style)
+        if self.simulating:
+            self.assign_text(self.elapsed,'Simulation    '+str(int(now))+'s   ·   '+str(len(eng.jobs))+' sources')
+        else:
+            enabled=[n for n,s in cfg['services'].items() if s.get('enabled')]
+            online=sum(eng.status.get(n,'').startswith('Connected') for n in enabled)
+            self.assign_text(self.elapsed,f'Live inputs    {online} / {len(enabled)} connected')
+        status='Display offline' if self.simulating and self.demo_name=='Display offline' else self.link.status
+        if self.simulating and self.demo_name=='Display offline':status='Simulated link loss  ·  preview continues'
+        self.assign_text(self.status,status+'    /    '+str(self.link.downloads)+' downloads' if self.link.sent else status)
+        detail='Last link failure: '+self.link.recovery.last_error if self.link.recovery.last_error else ''
+        if self.status.toolTip()!=detail:self.status.setToolTip(detail)
+        self.assign_text(self.output,'Disconnect' if self.connected() else 'Retry restore' if self.link.restore else 'Display setup' if self.simulating else 'Connect display')
+        self.assign_text(self.sidebar,('Preview only' if self.simulating else status)+'\nVersion  0.11.2')
         signature=(eng.revision,tuple(layout.slots),int(now),self.width(),status)
-        if self.record==signature:return
-        force=not self.record or self.record[:2]!=signature[:2]
+        if self.record==signature and getattr(self,"record_epoch",None)==eng.epoch:return
+        self.record_epoch=eng.epoch
+        first=not self.record
         self.record=signature
+        bar_key=tuple((cat,cfg['colors'][cat]) for cat in layout.slots)
+        force=first or bar_key!=self.bar_key
+        self.bar_key=bar_key
         if force:
             clear(self.bars)
             for c in layout.slots:
@@ -497,17 +587,24 @@ class Studio(QMainWindow):
                 bar.setStyleSheet('background:'+cfg['colors'][c]+';border-radius:3px')
                 self.bars.addWidget(bar,1)
             self.summary.setText('    /    '.join(str(layout.slots.count(c))+' '+c for c in dict.fromkeys(layout.slots)))
+        choices=tuple((k,x.name) for k,x in eng.jobs.items())
+        if choices!=self.list_keys.get('remove'):
+            self.list_keys['remove']=choices
+            old=self.removebox.currentData()
             self.removebox.clear()
-            for key,x in eng.jobs.items():self.removebox.addItem(x.name,key)
-            self.events.clear()
-            for item in eng.history:self.events.addItem('     '.join(item))
-        self.connections.clear()
-        if self.simulating:self.connections.addItem('Simulation  ·  external polling off')
+            for k,name in choices:self.removebox.addItem(name,k)
+            if old and self.removebox.findData(old)>=0:self.removebox.setCurrentIndex(self.removebox.findData(old))
+        self.refresh_list('events',self.events,tuple('     '.join(item) for item in eng.history))
+        if self.simulating:links=('Simulation  ·  external polling off',)
         else:
-            for s,v in {**{k:'Disabled' if not z.get('enabled') else 'Pending' for k,z in cfg['services'].items()},**eng.status}.items():
-                self.connections.addItem(s+'   /   '+v)
+            status_map={k:'Disabled' if not z.get('enabled') else 'Pending' for k,z in cfg['services'].items()}
+            status_map.update(eng.status)
+            links=tuple(s+'   /   '+v for s,v in status_map.items())
+        self.refresh_list('connections',self.connections,links)
         rows=sorted(eng.jobs.values(),key=lambda x:(x.state not in ATTENTION,not x.front,x.cat,x.name))
-        if force or len(self.labels)!=min(6,len(rows)):
+        row_key=tuple((x.key,x.name,cfg['colors'].get(x.name,cfg['colors'][x.cat])) for x in rows[:6])
+        if self.row_key!=row_key:
+            self.row_key=row_key
             clear(self.rows)
             self.labels=[]
             for x in rows[:6]:
@@ -523,14 +620,20 @@ class Studio(QMainWindow):
                 self.rows.addLayout(r)
             if not rows:self.rows.addWidget(label('Waiting for activity','meta'))
         for (title,state),x in zip(self.labels,rows):
-            title.setText(title.fontMetrics().elidedText(x.name,Qt.ElideRight,max(90,title.width()-6)))
-            title.setToolTip(x.name)
+            self.assign_text(title,title.fontMetrics().elidedText(x.name,Qt.ElideRight,max(90,title.width()-6)))
+            if title.toolTip()!=x.name:title.setToolTip(x.name)
             prog=x.data.get('progress')
             if x.cat=='Infrastructure':
                 from .kuma import summary
-                state.setText(summary(x,now))
+                self.assign_text(state,summary(x,now))
                 continue
-            state.setText(x.state+('  '+str(round(prog*100))+'%' if prog is not None else ''))
+            self.assign_text(state,x.state+('  '+str(round(prog*100))+'%' if prog is not None else ''))
+    def refresh_list(self,key,control,lines):
+        if self.list_keys.get(key)==lines:return
+        self.list_keys[key]=lines
+        control.clear()
+        control.addItems(list(lines))
+
     def closeEvent(self,e):
         if not self.exiting and self.cfg['tray'] and self.tray.isVisible():
             self.hide();e.ignore();return

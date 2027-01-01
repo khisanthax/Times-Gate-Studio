@@ -97,6 +97,7 @@ class Live(Engine):
         self.idle=0
         self.last_reminders=set()
         self.next_clock=0
+        self.schedule_due=0
         self.last_result={}
         self.disconnected={}
         self.known={}
@@ -112,9 +113,14 @@ class Live(Engine):
             self.next[name]=now+interval
     def pulse(self,now):
         cfg=self.cfg
+        # Between deadlines only completed workers and incoming Frigate events
+        # can change the store. Keep the same clock, retry and per-service periods.
+        if (now<min(self.next_clock,self.schedule_due) and not self.camera_feed
+                and not any(f.done() for f in self.pending.values())):return
         wall=time.time()
         if now>=self.next_clock:
             self.next_clock=now+1
+            self.epoch+=1
             if cfg.get('read_desktop',True):
                 try:
                     (target,running),self.idle,procs=window_read(cfg)
@@ -175,9 +181,13 @@ class Live(Engine):
             period=src.get('period',5 if src['type'] in PRINT_TYPES else 60 if src['type'] in PERSONAL_TYPES else 3)
             # Objects remain a single request per cycle, regardless of animation rate.
             self.poll(name,period,lambda n=name,s=src:read_source(n,s,cfg,wall),now)
+        late=False
         for name,f in list(self.pending.items()):
             if not f.done():continue
             self.pending.pop(name)
+            # A worker that finished after its own next due time must be reconsidered
+            # on the very next callback, just as in the original scheduler.
+            late|=self.next.get(name,now)<=now
             try:
                 result=f.result()
                 if name=='_sensors':
@@ -244,9 +254,13 @@ class Live(Engine):
                     self.put(Activity('Printing',name,'Disconnected',dict(pose='Offline',host=old.data.get('host')),key=key,want=1),now)
                 elif not old.until:
                     self.put(Activity(old.cat,old.name,'Stale',key=key,want=1,until=now+cfg['timing']['stale']),now)
+        self.schedule_due=now if late else min((t for name,t in self.next.items() if name not in self.pending and t>now),
+                              default=self.next_clock)
         for key,x in list(self.jobs.items()):
             if key.startswith('source:') and x.state not in ('Stale','Disconnected','Emergency') and not x.until:
                 s=cfg['services'].get(key[7:],{})
-                if now-x.seen>max(cfg['timing']['stale'],2*s.get('period',60)):
+                boundary=x.seen+max(cfg['timing']['stale'],2*s.get('period',60))
+                if now<=boundary:self.schedule_due=min(self.schedule_due,boundary)
+                if now>boundary:
                     self.put(Activity(x.cat,x.name,'Stale',dict(protected=x.cat=='Printing' and x.state in ACTIVE),key=key,want=1),now)
 

@@ -71,6 +71,8 @@ class Engine:
         self.revision=0
         self.previous_cards=()
         self.physical=False
+        self.rejoined=False
+        self.epoch=0
         self.tickets={}
         self.serial=0
         from .frigate import Overlay
@@ -90,20 +92,67 @@ class Engine:
         """A preview cannot acknowledge physical downloads."""
         if self.physical==connected:return
         self.physical=connected
+        self.rejoined=connected
+        self.epoch+=1
         self.next_turn=None
         self.next_category=None
-        self.received.clear()
+        # Already delivered tickets keep their original reading deadline across a
+        # disconnect. An unsent token still requires the current generation's receipt.
         if connected:
-            for x in self.jobs.values():
+            for x in tuple(self.jobs.values()):
                 if x.note and not self.cfg['dnd'] and x.state!='Emergency' and not x.data.get('_ticket'):
                     self.enqueue(x)
 
-    def enqueue(self,x):
+    # Reading time still starts at receipt. These are retention limits for unsent work.
+    NOTICE_LIMIT=20
+    RECONNECT_LIMIT=5
+    MAX_WAIT=180
+
+    @staticmethod
+    def protected_notice(x):
+        return (x.state=='Emergency' or x.priority>=5 or
+                x.cat=='Printing' and (x.state in ATTENTION or x.data.get('protected')) or
+                x.cat=='Infrastructure' and x.state in ATTENTION and not x.data.get('_banner'))
+
+    def discard_notice(self,token):
+        x=self.tickets.pop(token)
+        self.received.pop(token,None)
+        if self.jobs.get(x.key) is x:
+            if x.data.pop('_banner',False):
+                x.data.pop('_ticket',None)
+                x.data.pop('_queued',None)
+                x.data.pop('back_until',None)
+            else:self.drop(x.key)
+
+    def trim_notices(self,now,reconnect=False):
+        """Bound pending ordinary work independently of acknowledged reading windows."""
+        waiting=[]
+        for token,x in list(self.tickets.items()):
+            if token in self.received or self.protected_notice(x):continue
+            if now-x.data.get('_queued',x.since)>=self.MAX_WAIT:
+                self.discard_notice(token)
+            else:waiting.append(token)
+        limit=self.RECONNECT_LIMIT if reconnect else self.NOTICE_LIMIT
+        for token in waiting[:-limit]:self.discard_notice(token)
+
+    def enqueue(self,x,now=None):
+        # Merge only the same pending occurrence. Distinct IDs get distinct receipts.
+        def event(v):
+            return v.key,v.state,v.data.get('job'),v.data.get('event_id',v.data.get('value'))
+        for token,old in self.tickets.items():
+            if token not in self.received and event(old)==event(x):
+                x.data['_queued']=old.data.get('_queued',old.since)
+                x.data['_ticket']=token
+                self.tickets[token]=x
+                return
         self.serial+=1
+        x.data['_queued']=x.since if now is None else now
         x.data['_ticket']=self.serial
         self.tickets[self.serial]=x
+        if len(self.tickets)>self.NOTICE_LIMIT:self.trim_notices(x.seen)
 
     def acknowledge(self,tickets,now):
+        if tickets:self.epoch+=1
         for ticket in tickets:
             if ticket<0:
                 self.overlay.confirm(ticket,now)
@@ -116,12 +165,15 @@ class Engine:
             if x.data.get('_banner'):
                 x.data['back_until']=deadline
                 x.data.pop('_ticket',None)
+                x.data.pop('_queued',None)
                 self.tickets.pop(ticket,None)
                 self.received.pop(ticket,None)
             else:x.until=deadline
             self.revision+=1
 
     def eligible(self,now):
+        self.trim_notices(now,self.rejoined)
+        self.rejoined=False
         # One ticket per event, independently of the poller's current key.
         for token,x in list(self.tickets.items()):
             if x.data.get('_banner') and self.jobs.get(x.key) is not x:
@@ -137,6 +189,7 @@ class Engine:
                 if self.jobs.get(x.key) is x:
                     if x.data.pop('_banner',False):
                         x.data.pop('_ticket',None)
+                        x.data.pop('_queued',None)
                         x.data.pop('back_until',None)
                     else:self.drop(x.key)
         for key,x in list(self.jobs.items()):
@@ -155,6 +208,7 @@ class Engine:
 
     def drop(self,key):
         if self.jobs.pop(key,None):
+            self.epoch+=1
             self.revision+=1
 
     def put(self,x,now):
@@ -206,7 +260,7 @@ class Engine:
             # Partial recovery shares an active outage; do not expire that outage.
             x.data['back_until']=float('inf')
             x.data['_banner']=True
-            self.enqueue(x)
+            self.enqueue(x,now)
         if x.cat=='Printing' and x.state in ACTIVE and old and old.note:
             # Never queue a previous job's celebration over a new protected job.
             token=old.data.get('_ticket')
@@ -216,8 +270,9 @@ class Engine:
             if same and old.data.get('_ticket') in self.tickets:
                 token=old.data['_ticket']
                 x.data['_ticket']=token
+                x.data['_queued']=old.data.get('_queued',old.since)
                 self.tickets[token]=x
-            else:self.enqueue(x)
+            else:self.enqueue(x,now)
         if x.state in ATTENTION and x.cat not in ('Printing','Personal') and not x.note and not same:
             x.data['attention_until']=now+t['notice']
         if same and old.data.get('attention_until',0)>now:x.data['attention_until']=old.data['attention_until']
@@ -233,7 +288,9 @@ class Engine:
             self.last[ident]=now
         if len(self.last)>1024:
             self.last={item:t0 for item,t0 in self.last.items() if now-t0<t['cooldown']}
+        while len(self.last)>1024:self.last.pop(next(iter(self.last)))
         self.jobs[key]=x
+        self.epoch+=1
 
     def focus(self,target,now,running):
         # target is (category, display name), never a raw window title.
@@ -296,7 +353,7 @@ class Engine:
             self.next_category=now+max(period,t['hold'])
         groups=defaultdict(list)
         if self.physical and not self.cfg['dnd']:
-            for item in self.jobs.values():
+            for item in tuple(self.jobs.values()):
                 if item.note and not item.data.get('_ticket') and item.state!='Emergency' and (not item.until or item.until>now):
                     self.enqueue(item)
         for x in self.eligible(now):

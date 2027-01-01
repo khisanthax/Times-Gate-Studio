@@ -176,47 +176,49 @@ def printing(a,x):
 
 def render(layout,cfg,now,phase=0,printer_only=False):
     """Paint an already selected plan. Frame phase never selects a different entity."""
-    from . import familiars as fam
     from .planner import finalize
-    from .widgets import paint
     layout=finalize(layout,cfg,now,0)
-    result=[]
-    for i,card in enumerate(layout.cards):
-        cat,x,role=card.cat,card.item,card.role
-        if printer_only and cat!='Printing':continue
-        color=cfg['colors'].get(x.name,cfg['colors'].get(cat,cfg['accent']))
-        if cat=='Gaming':color=cfg['game_colors'].get(x.name,color)
-        if layout.override:color='#FF354F'
-        a=Art(color,phase,cfg)
-        a.palette=cfg['colors']
-        a.now=now
-        a.wall=layout.wall
-        a.cfg=cfg
-        a.printing='Printing' in layout.slots
-        if layout.override:
-            a.top('EMERGENCY')
-            if i in (0,4):a.icon('warning',58,34,WHITE)
-            else:a.label(64,58,x.name,42,WHITE,122)
-            a.d.line((0,94,127,94),fill=color,width=4+int(phase*4))
-            a.bottom('HOME ALERT')
-        elif card.role=='snapshot':
-            result.append(Image.frombytes('RGB',(128,128),x.data['pixels']))
-            continue
-        elif cat=='Printing':
-            who=fam.identity(x.name,cfg,x.data) if cfg.get('familiars') else None
-            if role=='fleet':
-                fleet(a,layout.groups[cat],layout.turn)
-            elif role=='portrait':
-                if who:
-                    try:fam.draw(a,x,who,phase)
-                    except (OSError,KeyError,IndexError,TypeError,ValueError):printing(a,x)
-                else:printing(a,x)
-            else:fam.detail(a,x,role)
-            result.append(a.im)
-            continue
-        else:
-            paint(a,card,layout.groups[cat],layout.turn)
-        result.append(a.finish(cfg['intensity']))
-    return result
+    return [render_panel(layout,cfg,now,phase,i) for i,card in enumerate(layout.cards)
+            if not printer_only or card.cat=='Printing']
+
+
+def render_panel(layout,cfg,now,phase,i):
+    """Render exactly one native LCD from an already finalized batch."""
+    from . import familiars as fam
+    from .widgets import paint
+    card=layout.cards[i]
+    cat,x,role=card.cat,card.item,card.role
+    if role=='snapshot' and not layout.override:
+        return Image.frombytes('RGB',(128,128),x.data['pixels'])
+    color=cfg['colors'].get(x.name,cfg['colors'].get(cat,cfg['accent']))
+    if cat=='Gaming':color=cfg['game_colors'].get(x.name,color)
+    if layout.override:color='#FF354F'
+    a=Art(color,phase,cfg)
+    a.palette=cfg['colors']
+    a.now=now
+    a.wall=layout.wall
+    a.cfg=cfg
+    a.printing='Printing' in layout.slots
+    if layout.override:
+        a.top('EMERGENCY')
+        if i in (0,4):a.icon('warning',58,34,WHITE)
+        else:a.label(64,58,x.name,42,WHITE,122)
+        a.d.line((0,94,127,94),fill=color,width=4+int(phase*4))
+        a.bottom('HOME ALERT')
+    elif cat=='Printing':
+        who=fam.identity(x.name,cfg,x.data) if cfg.get('familiars') else None
+        if role=='fleet':
+            fleet(a,layout.groups[cat],layout.turn)
+        elif role=='portrait':
+            if who:
+                try:fam.draw(a,x,who,phase)
+                except (OSError,KeyError,IndexError,TypeError,ValueError):printing(a,x)
+            else:printing(a,x)
+        else:fam.detail(a,x,role)
+        return a.im
+    else:
+        paint(a,card,layout.groups[cat],layout.turn)
+    return a.finish(cfg['intensity'])
+
 
 WIDGETS={}

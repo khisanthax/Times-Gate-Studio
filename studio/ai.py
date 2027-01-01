@@ -52,6 +52,8 @@ def signals(engine,now):
             if finished and engine.physical:
                 if engine.signals.get(key)==j['time']:continue
                 engine.signals[key]=j['time']
+                # Bound per-session terminal event timestamps independently of file churn.
+                while len(engine.signals)>1024:engine.signals.pop(next(iter(engine.signals)))
                 ttl=max(ttl,engine.cfg['timing']['stale'])
             if age>=ttl:
                 engine.drop(key)

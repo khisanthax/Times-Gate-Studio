@@ -59,6 +59,34 @@ def catalog():
     return packs
 
 
+_asset_stamp=None
+
+
+def ensure_assets(version):
+    global _asset_stamp
+    if version!=_asset_stamp:
+        load_pack.cache_clear()
+        sprite.cache_clear()
+        _asset_stamp=version
+
+
+def asset_version(names):
+    """Observe the selected local pack files without reopening their PNGs on a hit."""
+    state=[]
+    for name in sorted(set(names)):
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,30}',name):continue
+        for base in (BUILTIN,CUSTOM):
+            folder=base/name
+            if not folder.is_dir() or folder.is_symlink():continue
+            for file in ('pack.json','motion.json','effects.png','pose0.png','pose1.png','pose2.png','pose3.png'):
+                try:
+                    st=(folder/file).lstat()
+                    state.append((str(folder),file,st.st_mtime_ns,st.st_size,st.st_ino,st.st_mode))
+                except OSError:state.append(None)
+            break
+    return tuple(state)
+
+
 @lru_cache(20)
 def load_pack(name):
     root,accent=catalog()[name]
