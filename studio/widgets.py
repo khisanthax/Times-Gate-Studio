@@ -37,11 +37,22 @@ def pixels(a):
         a.d.line((x-12,38+j*9,x,38+j*9),fill=WHITE,width=1)
     a.bottom('✦',a.c)
 
-def personal(a,rows,k,n,step):
+def personal(a,rows,name,step):
     cfg=a.cfg
-    widgets=cfg['widgets'] or ['Clock']
-    dt=datetime.now()
-    name=widgets[(k+(step*n if n<len(widgets) else 0))%len(widgets)]
+    dt=datetime.fromtimestamp(a.wall)
+    if name=='Week':
+        a.top('ISO week')
+        a.label(64,57,str(dt.isocalendar().week),46)
+        a.bottom(str(dt.isocalendar().year))
+        return
+    if name=='Month':
+        import calendar
+        a.top(dt.strftime('%b %Y'))
+        for i,week in enumerate(calendar.monthcalendar(dt.year,dt.month)):
+            for col,num in enumerate(week):
+                if num:a.label(12+col*17,32+i*14,num,11,a.c if num==dt.day else WHITE,16)
+        a.bottom('MON   /   SUN')
+        return
     if name=='Clock':return clock(a,dt)
     if name=='Pixels':return pixels(a)
     if name=='Date':
@@ -66,7 +77,7 @@ def personal(a,rows,k,n,step):
         a.label(64,80,val(data['temp'],'°'+data['unit']),30)
         a.bottom(data['sky']+('  '+val(data['wind'],' km/h') if data.get('wind') is not None else ''))
     elif name in ('Tasks','Calendar'):
-        items=[i for x in rows if x.name==name and x.state!='Stale' for i in x.data.get('rows',[]) if not i['end'] or name=='Tasks' or i['end']>time.time()]
+        items=[i for x in rows if x.name==name and x.state!='Stale' for i in x.data.get('rows',[]) if not i['end'] or name=='Tasks' or i['end']>a.wall]
         items.sort(key=lambda i:i['at'] or 1e20)
         a.label(64,43,('Next' if name=='Calendar' else str(len(items))+' open') if items or data else '—',25)
         if items:
@@ -75,7 +86,7 @@ def personal(a,rows,k,n,step):
             a.bottom(datetime.fromtimestamp(r['at']).strftime('%a %H:%M') if r['at'] else 'Unscheduled')
         else:a.bottom('All clear' if data else 'No feed')
     else:
-        a.label(64,59,cfg['profile'].get(name,'—'),28)
+        a.label(64,59,cfg['profile'].get(name,'No feed'),28)
         a.bottom(dt.strftime('%H:%M'))
 
 def metric(a,name,value,suffix,points=None,system=False):
@@ -87,44 +98,75 @@ def metric(a,name,value,suffix,points=None,system=False):
         if points:a.graph(points)
         else:a.bar(86,value if isinstance(value,float) and 0<=value<=1 else None)
 
-def active(a,rows,k,n,step):
-    choices=[x for x in rows if x.state in ATTENTION or x.note] or rows
-    # Keep each task's detail panels adjacent. Advance by full groups on rotation.
-    x=choices[(step*n+k)%len(choices)]
-    if any(r.front for r in rows) and len(choices)==len(rows):
-        x=next(v for v in rows if v.front) if k==0 else x
+def health(a,x):
+    from .planner import VITALS,valid
+    hot=x.data.get('hot') or ()
+    alert=x.state=='Alert' or hot
+    if alert:a.c='#FF794B'
+    a.top('PC alert' if alert else 'PC health')
+    rows=[m for m in VITALS if valid(x.data,m)]
+    for i,key in enumerate(rows):
+        y=35+27*i
+        c='#FF794B' if key in hot else '#54E7CA'
+        pct=x.data[key]
+        a.label(7,y,key,12,WHITE,46,'lm')
+        a.label(120,y,val(pct,'%'),14,c,62,'rm')
+        a.d.rounded_rectangle((7,y+9,120,y+13),2,fill=shade(c,.22))
+        if pct>0:a.d.rectangle((7,y+9,7+int(113*min(1,pct/100)),y+13),fill=c)
+    warning='High: '+', '.join(hot) if hot else 'High usage' if alert else 'SYSTEM'
+    a.bottom(warning,a.c)
+
+
+def paint(a,card,rows,turn):
+    x=card.item
+    role=card.role
     data=x.data
-    if len(rows)>1 and x.cat!='Gaming':k=0
+    if card.cat=='Personal':return personal(a,(x,),role,turn)
+    if card.cat=='Infrastructure':return infrastructure(a,x)
+    if role=='Health':return health(a,x)
+    if role in ('CPU °C','GPU °C','Down','Up','Disk'):
+        if role in data.get('hot',()):a.c='#FF7950'
+        metric(a,role.replace(' °C',' temp'),data[role],'°C' if '°' in role else ' MiB/s',data.get('history',{}).get(role),True)
+        a.bottom('High' if role in data.get('hot',()) else 'SYSTEM')
+        return
     if x.state in ('Disconnected','Unavailable','Stale','No data'):
         a.top(x.cat);a.label(64,55,x.name,17);a.bottom(x.state,'#FFAD54');return
     if x.cat=='Gaming':
         a.c=a.cfg['game_colors'].get(x.name,a.c)
-        names=a.cfg['game_widgets'].get(x.name) or (['Session','CPU','GPU','Since load'] if x.name=='Diablo IV' else ['Session','GPU','CPU','RAM'])
-        key=names[k%len(names)]
-        if key in ('Session','Since load','Last gap'):
-            a.top(x.name)
-            elapsed=data.get(key,a.now-x.since if key=='Session' else None)
-            if key=='Session':
-                # A custom crest, with a distinct rune for each game.
+        a.top(x.name)
+        if role=='game':
+            a.label(64,58,'GAME',25,a.c)
+            a.bottom(x.state)
+        elif role in ('Session','Since load','Last gap'):
+            elapsed=data.get(role,a.now-x.since if role=='Session' else None)
+            if role=='Session':
                 for off in (0,5):
                     a.d.polygon([(64,23+off),(91-off,36),(84-off,57),(64,72-off),(44+off,57),(37+off,36)],outline=a.c,width=2)
                 a.label(64,45,'IV' if x.name=='Diablo IV' else ''.join(p[0] for p in x.name.split())[:3],19)
             a.label(64,88,duration(elapsed),22)
-            a.bottom(key.upper(),a.c)
+            a.bottom(role.upper(),a.c)
         else:
-            metric(a,key,data.get(key),'%' if key in ('CPU','GPU','RAM') else '°' if '°' in key else '')
-            a.bottom(x.name)
-    elif x.cat=='PC':
-        order=data.get('hot',[])+['CPU','GPU','RAM','CPU °C','GPU °C','Down','Up','Disk']
-        order=list(dict.fromkeys(order))
-        key=order[k if data.get('hot') and k<len(data['hot']) else (step*n+k)%len(order)]
-        if key in data.get('hot',[]):a.c='#FF7950'
-        metric(a,key,data.get(key),'%' if key in ('CPU','GPU','RAM') else '°' if '°' in key else ' MB/s',data.get('history',{}).get(key))
-        a.bottom('Unavailable' if key not in data else 'High usage' if key in data.get('hot',[]) else 'SYSTEM')
+            a.label(64,59,val(data[role],''),32)
+            a.bottom('LOAD SCREENS' if role=='Loads' else role.upper(),a.c)
     elif x.cat in ('AI','Creation'):
-        if k<2:a.top(x.name)
-        if k==0:
-            if 'thumb' in data:
+        a.top(x.name+(' #'+str(data['_ordinal']) if '_ordinal' in data else ''))
+        if role=='frames':
+            a.label(64,48,val(data.get('frame'),''),30)
+            a.label(64,78,'FRAME',11,a.c)
+            a.bottom('Of '+str(data['total']) if data.get('total') else x.state)
+        elif role=='duration':
+            elapsed=max(0,a.now-data.get('start',x.since))
+            if x.cat=='AI' and a.printing:
+                elapsed_text=f'{int(elapsed//60)} min' if elapsed>=60 else '<1 min'
+            else:elapsed_text=duration(elapsed)
+            a.label(64,54,elapsed_text,25)
+            a.label(64,79,'ELAPSED',11,a.c)
+            a.bottom(data.get('project') if a.cfg.get('show_titles') and data.get('project') else x.state)
+        elif role=='progress':
+            a.dial(data['progress'],val(data['progress']*100,'%'),'PROGRESS')
+            a.bottom(x.state)
+        else:
+            if data.get('thumb') is not None:
                 pic=data['thumb']
                 a.im.paste(pic,(64-pic.width//2,62-pic.height//2),pic)
             elif data.get('progress') is not None:
@@ -132,39 +174,23 @@ def active(a,rows,k,n,step):
             elif x.state in FINAL or x.state in ATTENTION:
                 a.label(64,59,'✓' if x.state=='Completed' else '!',53,'#55EEA9' if x.state=='Completed' else '#FF984F')
             else:glow(a)
-            if x.cat=='Creation' and data.get('frame') and int(a.now//4)%2:
-                a.bottom('Frame '+str(data['frame'])+' / '+str(data.get('total') or '—'),a.c)
-            elif len(rows)>1 and int(a.now//4)%2:
-                a.bottom(str(len(rows))+' tasks  /  '+x.state,a.c)
+            if data.get('stage') and int(a.now//4)%2:a.bottom(data['stage'],a.c)
             else:a.bottom(x.state,a.c)
-        elif k==1:
-            elapsed=a.now-data.get('start',x.since)
-            if x.cat=='AI' and a.printing:
-                elapsed_text=f'{int(elapsed//60)} min' if elapsed>=60 else '<1 min'
-            else:
-                elapsed_text=duration(elapsed)
-            a.label(64,54,elapsed_text,25)
-            a.label(64,79,'DURATION',11,a.c)
-            a.bottom(data.get('project') or x.state)
-        else:
-            name=('CPU','GPU','RAM','Disk')[k-2]
-            metric(a,name,data.get(name),'%' if name!='Disk' else ' MB/s',system=x.cat=='AI')
-            if x.cat=='Creation':
-                a.bottom('Frame '+str(data['frame']) if data.get('frame') else x.name)
     else:
         a.top(x.cat)
         a.label(64,48,x.name,18)
         a.label(64,77,x.state,16,a.c)
-        a.bottom(data.get('value') or (datetime.fromtimestamp(data['at']).strftime('%H:%M') if data.get('at') else time.strftime('%H:%M')))
+        stamp=data.get('at')
+        if data.get('value') is not None:a.bottom(data['value'])
+        elif stamp:a.bottom(datetime.fromtimestamp(stamp).strftime('%H:%M'))
+        else:a.bottom(datetime.fromtimestamp(a.wall).strftime('%H:%M'))
 
-WIDGETS.update(dict.fromkeys(('Gaming','PC','Home','AI','Creation','Productivity'),active))
-def infrastructure(a,rows,k,n,step):
+def infrastructure(a,x):
     from .kuma import span
-    x=rows[(step*n+k)%len(rows)]
     info=x.data
     if not info.get('count'):
         a.top('UPTIME KUMA')
-        a.label(64,61,'No incident',17)
+        a.label(64,61,x.state if x.state in ('Unavailable','Stale','Unconfirmed') else 'No incident',17)
         a.bottom('INFRASTRUCTURE')
         return
     restored=x.state=='Recovered'
@@ -178,7 +204,7 @@ def infrastructure(a,rows,k,n,step):
     a.label(64,80,state,14,color)
     a.bar(93,1 if restored else .65+.30*math.cos(a.phase*math.tau))
     member=info['members'][int(a.now//4)%count]
-    if info.get('back_until',0)>a.now and not restored and int(a.now//4)%2:
+    if info.get('back_until',0)>a.now and not restored:
         member=str(info['recovered'])+' back up'
     a.bottom(member if count>1 or member!=x.name else 'UPTIME KUMA')
 

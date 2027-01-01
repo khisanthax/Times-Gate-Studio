@@ -174,7 +174,8 @@ def detail(a,x,kind):
     """Secondary panels only. Keep the printer's own color on its HUD."""
     from .hud import WHITE,SOFT,val,duration,shade
     a.c=a.palette.get(x.name,a.c)
-    if kind!='diagnosis':a.top(x.name)
+    if kind=='model':a.top('Model preview' if hasattr(x.data.get('thumb'),'width') else 'Generic icon')
+    elif kind!='diagnosis':a.top(x.name)
     d=x.data
     if kind=='diagnosis':
         color='#FF5069' if x.state in ('Disconnected','Error','Stale','Unavailable') else '#FFB24F'
@@ -204,78 +205,144 @@ def detail(a,x,kind):
         else:
             pose=select(x)
             label=LABELS[STATES.index(pose)] if pose in STATES else x.state
-            a.dial(p,val(p*100,'%') if p is not None else '—',label.upper())
-        a.bottom('ETA  '+duration(d.get('remaining_now',d.get('eta'))))
+            if p is None:
+                a.label(64,58,timer(d.get('remaining_now',d.get('eta'))),27)
+                a.label(64,85,'TIME LEFT',12,a.c)
+            else:a.dial(p,val(p*100,'%'),label.upper())
+        a.bottom('ETA  '+duration(d.get('remaining_now',d.get('eta'))) if p is not None and timer(d.get('remaining_now',d.get('eta'))) else x.name)
     elif kind=='thermal':
-        if d.get('chamber') is not None and d.get('nozzle') is None and 'ams' not in d:
+        if d.get('nozzle') is None and d.get('bed') is not None:
+            a.label(64,47,val(d['bed'],'°'),28)
+            a.label(64,74,'BED',12,a.c)
+            if d.get('chamber') is not None:a.bottom('Case '+val(d['chamber'],'°'))
+        elif d.get('chamber') is not None and d.get('nozzle') is None:
             a.label(64,47,val(d['chamber'],'°'),28)
             a.label(64,74,'CHAMBER',12,a.c)
-            a.bottom('Resin  /  UV')
+            a.bottom(x.state)
         else:
             a.label(64,39,val(d.get('nozzle'),'°'),26)
             a.label(64,55,'NOZZLE',10,a.c)
             a.graph(d.get('history',[]))
-            thermal='Bed '+val(d.get('bed'),'°C')
+            thermal='Bed '+val(d['bed'],'°C') if d.get('bed') is not None else ''
             if d.get('chamber') is not None:thermal+='  Case '+val(d['chamber'],'°')
-            a.bottom(thermal)
+            a.bottom(thermal or x.state)
     elif kind=='model':
-        if d.get('thumb') is not None:
+        if hasattr(d.get('thumb'),'width'):
             im=d['thumb']
             a.im.paste(im,((128-im.width)//2,62-im.height//2),im)
         else:a.machine()
-        a.bottom(d.get('job') or 'No preview')
+        a.bottom(d.get('job') or x.name)
     elif kind=='material':
         a.label(64,36,'MATERIAL',10,a.c)
-        a.label(64,58,d.get('material') or '—',24)
-        a.label(64,82,d.get('feed') or 'No feeder data',12,SOFT)
-        if 'ams_humidity' in d:
+        material=d.get('material') or d.get('feed') or ('AMS' if 'ams' in d else val(d.get('grams'),' g'))
+        a.label(64,58,material,22)
+        a.label(64,82,d.get('feed') if d.get('material') and d.get('feed') else x.state,12,SOFT)
+        if d.get('ams_temp') is not None and d.get('ams_humidity') is None:
+            a.bottom('AMS '+val(d.get('ams_temp'),'°C'))
+        elif d.get('ams_humidity') is not None:
             slot=d.get('active_slot')
-            remaining=d['ams'][slot]['remain'] if slot else None
+            remaining=d['ams'].get(slot,{}).get('remain') if slot and hasattr(d.get('ams'),'get') else None
             status='RH '+val(d['ams_humidity'],'%')+'   Left '+val(remaining,'%')
             if d.get('ams_temp') is not None and a.now%10>=5:status='AMS '+val(d['ams_temp'],'°C')
             a.bottom(status)
-        else:a.bottom(val(d.get('grams'),' g') if d.get('grams') is not None else 'Inventory —')
+        else:a.bottom(val(d.get('grams'),' g') if d.get('grams') is not None else x.name)
     else:
-        a.label(64,46,str(d.get('layer') or '—')+' / '+str(d.get('layers') or '—'),21)
-        a.label(64,69,'LAYER',11,a.c)
+        layer,maximum=d.get('layer'),d.get('layers')
+        title='TOTAL LAYERS' if layer is None else 'LAYER'
+        reading=str(maximum) if layer is None else str(layer)+(' / '+str(maximum) if maximum else '')
+        a.label(64,46,reading,21)
+        a.label(64,69,title,11,a.c)
         a.bar(88,fraction(x))
-        a.bottom('Remaining '+(timer(d.get('eta')) or '—'))
+        eta=timer(d.get('remaining_now',d.get('eta')))
+        a.bottom('Remaining '+eta if eta else x.state)
+
+
+def printer_id(x):
+    # Explicit hardware IDs or equivalent aliases only. Several Klipper instances
+    # can share the same host and must not be collapsed by server address.
+    return str(x.data.get('printer_id') or x.name).casefold().removesuffix('.local')
+
+
+def details(x):
+    """Only offer supported views. Keep the job title even without a slicer image."""
+    d=x.data
+    def has(*fields):
+        return any(usable(k) for k in fields)
+    def usable(k):
+        v=d.get(k)
+        if k=='thumb':return hasattr(v,'width') and hasattr(v,'height')
+        if k in ('job','feed','material','reason'):
+            return isinstance(v,str) and v.strip().lower() not in ('','—','unknown','unavailable','none','n/a','-')
+        return type(v) in (int,float) and math.isfinite(v) and v>=0
+    if x.state in ('Disconnected','Unavailable','Stale','No data') or select(x)=='Offline':return []
+    kinds=[]
+    if x.state in ('Error','Failed','Paused','Filament change') or d.get('hms') or has('reason'):
+        kinds.append('diagnosis')
+    if x.state in ('Ready','Idle','Canceled','Completed'):
+        order=['model','layers','material']
+    elif x.state=='Filament change' or select(x) in ('AMS','Change'):
+        order=['material','thermal','job','layers','model']
+    elif x.state=='Starting' or 'heat' in select(x).lower():
+        order=['thermal','job','model','material','layers']
+    else:
+        order=['job','thermal','model','material','layers']
+    available={'job':fraction(x) is not None or bool(timer(d.get('remaining_now',d.get('eta')))),
+               'thermal':has('nozzle','bed','chamber'),
+               'model':has('thumb','job'),
+               'material':has('feed','material','grams','ams_humidity','ams_temp'),
+               'layers':has('layer','layers')}
+    return kinds+[role for role in order if available[role]]
 
 
 def plan(rows,n,step,cfg,now):
-    """Return one plan for the engine's existing Printing slots."""
+    """Use a fixed candidate ring for the entire turn, independent of append count."""
     from .core import ATTENTION,ACTIVE
-    rows=[x for x in rows if x.state in ACTIVE or x.data.get('protected') or x.state in ('Completed','Canceled')] or rows
-    urgent=[x for x in rows if x.state in ATTENTION or select(x) in ('Offline','Error')]
-    if len(rows)<=n and not urgent:
-        # Spare detail screens can cycle independently of physical portraits.
-        rows=sorted(rows,key=lambda x:(x.name,x.key))
-    def rotate(q):
-        if len(rows)<=n and not urgent:return q
-        return q[step%len(q):]+q[:step%len(q)] if q else []
-    if n==1:
-        # Keep a warning in rotation while still showing other protected work.
-        if not urgent or len(urgent)==len(rows):return [(rotate(rows)[0],'portrait')]
-        other=[r for r in rows if r not in urgent]
-        chosen=urgent if step%2==0 else other
-        return [(chosen[(step//2)%len(chosen)],'portrait')]
-    celebrating=[x for x in rows if x.state=='Completed']
-    first=rotate(urgent or celebrating or rows)[0]
-    remainder=rotate([x for x in rows if x is not first])
-    if urgent:
-        ordered=[first,*[v for v in remainder if v in urgent],*[v for v in remainder if v not in urgent]]
-    else:
-        ordered=rotate(rows) if not celebrating else [first]+remainder
-        first=ordered[0]
-    count=min(len(rows),n-1 if urgent else n)
-    cards=[(x,'portrait') for x in ordered[:count]]
-    if urgent:cards.insert(1,(first,'diagnosis'))
-    if len(cards)<n:
-        options=['job','thermal','model','material','layers']
-        if urgent:options=['thermal','job','material','model','layers']
-        if first.state=='Completed':options=['model','layers','thermal','material','job']
-        if len(rows)>1:options=['job','thermal','material','model','layers']
-        for j in range(n-len(cards)):
-            cards.append((first,options[(j+step*(n-len(cards)))%len(options)]))
-    return cards
+    if n<1 or not rows:return []
+    rows=[x for x in rows if x.state in ACTIVE or x.data.get('protected') or
+          x.state in ('Completed','Canceled','Filament change','Failed')] or rows
+    # Source aliases can report the same machine. The fault wins over a healthy alias.
+    machines={}
+    for x in sorted(rows,key=lambda r:(r.state not in ATTENTION,r.since,r.key)):
+        alias=printer_id(x)
+        machines.setdefault(alias,x)
+    rows=sorted(machines.values(),key=lambda r:(r.name,r.key))
+    urgent=[x for x in rows if x.state in ATTENTION or select(x) in ('Offline','Error','HMS')]
+    others=[x for x in rows if x not in urgent]
+    def rotate(q,turn):
+        offset=turn%len(q) if q else 0
+        return q[offset:]+q[:offset]
 
+    if n==1:
+        if urgent and others:
+            pool=urgent if step%2==0 else others
+            return [(rotate(pool,step//2)[0],'portrait')]
+        return [(rotate(rows,step)[0],'portrait')]
+    if urgent:
+        # When incidents exceed capacity, include healthy protected jobs periodically.
+        if others and len(urgent)>=n:
+            ordered=rotate(urgent,step)[:n-1]+rotate(others,step)
+        else:ordered=rotate(urgent,step)+rotate(others,step if len(rows)>n else 0)
+    elif len(rows)>n:
+        ordered=rotate(rows,step)
+    else:
+        ordered=sorted(rows,key=lambda r:(r.state!='Completed',r.name))
+    cards=[(x,'portrait') for x in ordered[:n]]
+    spare=n-len(cards)
+    if not spare:return cards
+    if urgent and 'diagnosis' in details(ordered[0]):
+        cards.insert(1,(ordered[0],'diagnosis'))
+        spare-=1
+    if not spare:return cards
+    # Interleave machines before taking another detail from the same job.
+    queue=[]
+    if len(rows)>1:queue.append((ordered[0],'fleet'))
+    sources=rows
+    choices=[[(x,r) for r in details(x) if not (r=='diagnosis' and x is ordered[0] and urgent)]
+             for x in sources]
+    for i in range(max(map(len,choices),default=0)):
+        queue.extend(q[i] for q in choices if i<len(q))
+    if len(queue)>spare:
+        # Both the stride and modulus are constants for the whole selection.
+        stride=spare if len(rows)==1 else 1
+        queue=rotate(queue,step*stride)
+    return cards+queue[:spare]

@@ -48,10 +48,17 @@ def signals(engine,now):
             ttl=engine.cfg['timing']['notice'] if finished else engine.cfg.get('agent_timeout',3600) if name in ('Codex','Claude Code') else 75
             if not finished and age>engine.cfg['timing']['stale'] and name in ('ChatGPT','Claude'):
                 j['front']=False
+            # The same terminal file is polled repeatedly. Consume its timestamp once.
+            if finished and engine.physical:
+                if engine.signals.get(key)==j['time']:continue
+                engine.signals[key]=j['time']
+                ttl=max(ttl,engine.cfg['timing']['stale'])
             if age>=ttl:
                 engine.drop(key)
                 continue
             data={'project':j.get('project','') if engine.cfg['show_titles'] else ''}
+            data['task']=task
+            if finished:data['event_id']=j['time']
             if key in engine.jobs and engine.jobs[key].state not in FINAL:
                 data['start']=engine.jobs[key].data.get('start',engine.jobs[key].since)
             engine.put(Activity('AI',name,state,data,front=j['front'] and not finished,key=key,until=now+ttl-age if finished else 0),now)

@@ -101,7 +101,10 @@ class Live(Engine):
         self.disconnected={}
         self.known={}
         self.incidents={}
+        self.camera_feed=None
     def shutdown(self):
+        if self.camera_feed:self.camera_feed.stop.set()
+        self.overlay.clear()
         self.pool.shutdown(wait=False,cancel_futures=True)
     def poll(self,name,interval,fn,now):
         if name not in self.pending and now>=self.next.get(name,0):
@@ -148,8 +151,23 @@ class Live(Engine):
                 if x.cat=='Printing' and x.state=='Printing' and x.data.get('eta') is not None:
                     x.data['remaining_now']=max(0,x.data['eta']-(now-x.seen))
             reminders(self,now,wall)
+        from .frigate import TYPE as CAMERA,Subscriber
+        muted=cfg['dnd'] or not cfg['enabled'].get('Home',True)
         for name,src in cfg['services'].items():
             if not src.get('enabled',False):continue
+            if src['type']==CAMERA:
+                if muted:
+                    if self.camera_feed:
+                        self.camera_feed.stop.set()
+                        self.camera_feed=None
+                    self.status[name]='Muted'
+                else:
+                    if self.camera_feed is None:
+                        self.camera_feed=Subscriber(src)
+                        self.camera_feed.thread.start()
+                    self.camera_feed.pulse(self,now)
+                    self.status[name]=self.camera_feed.status
+                continue
             if src['type']==kuma.TYPE and not cfg['enabled'].get(kuma.CATEGORY,True):continue
             if src['type'] in PRINT_TYPES and not cfg['enabled']['Printing']:continue
             cat={'Creative bridge':'Creation','AI bridge':'AI','PC bridge':'PC','Home Assistant':'Home','HA Weather':'Personal'}.get(src['type'])

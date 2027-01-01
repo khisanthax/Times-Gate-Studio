@@ -45,12 +45,15 @@ class Activity:
 ACTIVE={'Printing','Paused','Error','Filament change','Starting'}
 ATTENTION={'Outage','Paused','Error','Failed','Alert','Waiting for input','Filament change'}
 FINAL={'Completed','Failed','Dismissed','Idle'}
-@dataclass
+@dataclass(frozen=True)
 class Layout:
     slots:list
     groups:dict
     color:str
     override:bool=False
+    cards:tuple=()
+    turn:int=0
+    wall:float=field(default_factory=time.time)
 
 class Engine:
     def __init__(self,cfg):
@@ -66,6 +69,86 @@ class Engine:
         self.candidate=None
         self.grace_until=0
         self.revision=0
+        self.previous_cards=()
+        self.physical=False
+        self.tickets={}
+        self.serial=0
+        from .frigate import Overlay
+        self.overlay=Overlay()
+        self.signals={}
+        self.notice_turn=0
+        self.received={}
+        self.turn=0
+        self.category_turn=0
+        self.next_category=None
+        self.next_turn=None
+
+    def output_mode(self,connected):
+        """A preview cannot acknowledge physical downloads."""
+        if self.physical==connected:return
+        self.physical=connected
+        self.next_turn=None
+        self.next_category=None
+        self.received.clear()
+        if connected:
+            for x in self.jobs.values():
+                if x.note and not self.cfg['dnd'] and x.state!='Emergency' and not x.data.get('_ticket'):
+                    self.enqueue(x)
+
+    def enqueue(self,x):
+        self.serial+=1
+        x.data['_ticket']=self.serial
+        self.tickets[self.serial]=x
+
+    def acknowledge(self,tickets,now):
+        for ticket in tickets:
+            if ticket<0:
+                self.overlay.confirm(ticket,now)
+                continue
+            x=self.tickets.get(ticket)
+            if not x or ticket in self.received:continue
+            self.received[ticket]=now
+            ttl='completion' if x.cat=='Printing' else 'notice'
+            deadline=now+max(1,self.cfg['timing'][ttl])
+            if x.data.get('_banner'):
+                x.data['back_until']=deadline
+                x.data.pop('_ticket',None)
+                self.tickets.pop(ticket,None)
+                self.received.pop(ticket,None)
+            else:x.until=deadline
+            self.revision+=1
+
+    def eligible(self,now):
+        # One ticket per event, independently of the poller's current key.
+        for token,x in list(self.tickets.items()):
+            if x.data.get('_banner') and self.jobs.get(x.key) is not x:
+                self.tickets.pop(token,None)
+                continue
+            if token in self.received and x.until<=now:
+                self.tickets.pop(token)
+                self.received.pop(token)
+                if self.jobs.get(x.key) is x:self.drop(x.key)
+            elif self.cfg['dnd'] or not self.cfg['enabled'].get(x.cat,True):
+                self.tickets.pop(token)
+                self.received.pop(token,None)
+                if self.jobs.get(x.key) is x:
+                    if x.data.pop('_banner',False):
+                        x.data.pop('_ticket',None)
+                        x.data.pop('back_until',None)
+                    else:self.drop(x.key)
+        for key,x in list(self.jobs.items()):
+            # Simulator-only time is virtual: ordinary fixture expiry is deterministic.
+            if x.data.get('_ticket') in self.tickets:continue
+            if x.until and x.until<=now:
+                self.drop(key)
+                continue
+            yield x
+        # Keep a delivered notice in its place for the full reading window.
+        seen=set()
+        for x in self.tickets.values():
+            if x.key not in seen:
+                seen.add(x.key)
+                yield x
 
     def drop(self,key):
         if self.jobs.pop(key,None):
@@ -84,7 +167,11 @@ class Engine:
         if x.state in ('Idle','Dismissed'):
             self.drop(key)
             return
-        same=bool(old and old.state==x.state and old.name==x.name and old.data.get('job')==x.data.get('job'))
+        same=bool(old and x.cat==old.cat and old.state==x.state and old.name==x.name and old.data.get('job')==x.data.get('job'))
+        if x.cat=='Home' and old and x.data.get('value')!=old.data.get('value'):same=False
+        if same and x.data.get('event_id')!=old.data.get('event_id'):same=False
+        if x.cat=='AI' and not same and old and old.state in FINAL and x.state not in FINAL:
+            x.data['start']=now
         if same:
             x.since=old.since
             x.until=old.until or x.until
@@ -104,12 +191,30 @@ class Engine:
         if x.state=='Emergency':
             if x.cat!='Home' or key not in self.cfg['emergency']:
                 x.state='Alert'
-        x.note = x.note or x.state in ('Completed','Canceled','Failed','Alert')
+        x.note = x.cat!='PC' and (x.note or x.state in ('Completed','Canceled','Failed','Alert'))
+        if x.cat=='PC' and x.state=='Alert':x.until=0
         if x.note and not x.until and x.state!='Emergency':
             x.until=now+t['notice']
-        ident=(key,x.state,x.data.get('job',''))
+        ident=(key,x.state,x.data.get('job',''),x.data.get('event_id',x.data.get('value','')) if x.note else '')
         if not same and x.state!='Emergency' and x.note and now-self.last.get(ident,-1e6)<t['cooldown']:
             return
+        if (x.cat=='Infrastructure' and x.data.get('recovered') and not x.note
+                and self.physical and not self.cfg['dnd']):
+            # Partial recovery shares an active outage; do not expire that outage.
+            x.data['back_until']=float('inf')
+            x.data['_banner']=True
+            self.enqueue(x)
+        if x.cat=='Printing' and x.state in ACTIVE and old and old.note:
+            # Never queue a previous job's celebration over a new protected job.
+            token=old.data.get('_ticket')
+            self.tickets.pop(token,None)
+            self.received.pop(token,None)
+        if self.physical and x.note and x.state!='Emergency' and not self.cfg['dnd']:
+            if same and old.data.get('_ticket') in self.tickets:
+                token=old.data['_ticket']
+                x.data['_ticket']=token
+                self.tickets[token]=x
+            else:self.enqueue(x)
         if x.state in ATTENTION and x.cat not in ('Printing','Personal') and not x.note and not same:
             x.data['attention_until']=now+t['notice']
         if same and old.data.get('attention_until',0)>now:x.data['attention_until']=old.data['attention_until']
@@ -153,13 +258,32 @@ class Engine:
     def layout(self,now):
         cfg=self.cfg
         t=cfg['timing']
-        if self.origin is None:self.origin=now
-        tick=int((now-self.origin)//max(1,t['rotate'],t['hold']))
+        from .planner import finalize,split_pin,candidates,coalesce
+        period=max(1,t['rotate'])
+        if self.physical:
+            from .output import output_period
+            period=max(period,output_period(cfg))
+        if self.next_turn is None:self.next_turn=now+period
+        # Keep the displaced detail on its current turn until a normal refresh restores it.
+        if self.overlay.active or self.overlay.restore:
+            self.next_turn=now+period
+            self.next_category=now+max(period,t['hold'])
+        if now>=self.next_turn:
+            # Never skip unseen jobs when the app slept or polling was delayed.
+            self.turn+=1
+            self.next_turn=now+period
+        tick=self.turn
+        # Layout hold is separate from widget rotation and preview animation.
+        if self.next_category is None:self.next_category=now+max(period,t['hold'])
+        if now>=self.next_category:
+            self.category_turn+=1
+            self.next_category=now+max(period,t['hold'])
         groups=defaultdict(list)
-        for key,x in list(self.jobs.items()):
-            if x.until and x.until<=now:
-                self.drop(key)
-                continue
+        if self.physical and not self.cfg['dnd']:
+            for item in self.jobs.values():
+                if item.note and not item.data.get('_ticket') and item.state!='Emergency' and (not item.until or item.until>now):
+                    self.enqueue(item)
+        for x in self.eligible(now):
             if not cfg['enabled'].get(x.cat,True) and x.cat not in ('Gaming','Printing') and x.state!='Emergency':
                 continue
             if (x.note or x.cat=='Infrastructure') and cfg['dnd'] and x.state!='Emergency':continue
@@ -168,26 +292,36 @@ class Engine:
             groups[x.cat].append(x)
         emergency=next((x for x in groups['Home'] if x.state=='Emergency' and x.key in cfg['emergency']),None)
         if emergency:
+            self.overlay.wanted=False
+            # An interruption invalidates any incomplete reading window.
+            self.received.clear()
             self.prev=['Home']*5
-            return Layout(self.prev,{'Home':[emergency]},'#FF364E',True)
+            return finalize(Layout(self.prev[:],{'Home':[emergency]},'#FF364E',True),cfg,now,tick)
         personal='Personal'
         groups[personal].append(Activity(personal,'Idle'))
-        for key in cfg['pins'] if cfg['automatic'] else cfg['manual']:
-            if key and key not in groups and (not cfg['automatic'] or key=='PC'):
+        raw=cfg['pins'] if cfg['automatic'] else cfg['manual']
+        pins=[split_pin(v)[0] for v in raw]
+        for key in pins:
+            if key and key not in groups and (not cfg['automatic'] or key=='PC' or any(p.startswith(key+':') for p in raw)):
                 groups[key]=[Activity(key,'No signal','Unavailable')]
         def score(x):
             return min(4,max(1,x.priority or cfg['priority'].get(x.cat,0) or
                     (4 if x.state in ATTENTION or x.note else 3 if x.front else 1 if x.cat==personal else 2)))
-        groups={c:sorted(rows,key=lambda a:(-score(a),a.key)) for c,rows in groups.items() if rows}
+        groups={c:sorted(rows,key=lambda a:(-score(a),a.data.get('_ticket',1e12),a.key)) for c,rows in groups.items() if rows}
+        for category in ('AI','Creation','Productivity'):
+            if category in groups:groups[category]=coalesce(groups[category])
+        pools=candidates(groups,cfg,tick,now,raw)
+        groups={c:rows for c,rows in groups.items() if pools[c] or c in pins or c=='Personal'}
         active=any(x.state in ACTIVE or x.data.get('protected') for x in groups.get('Printing',[]))
         game=any(x.front for x in groups.get('Gaming',[]))
         reserve={'Printing':max(1,min(3,cfg['print_min'])) if active else 0,'Gaming':max(2,min(4,cfg['protect'])) if game else 0}
         for c,rows in groups.items():
+            if game and c=='Printing' and cfg['automatic']:continue
             reserve[c]=max(reserve.get(c,0),max(x.minimum for x in rows))
         if active and cfg['automatic'] and not game:
             # Protect one portrait per running machine before expanding the focused app.
             printers=sum(1 for x in groups['Printing'] if x.state in ACTIVE or x.data.get('protected'))
-            pinned=Counter(pin for pin in cfg['pins'] if pin and pin!='Printing' and (pin in groups or pin=='PC'))
+            pinned=Counter(pin for pin in pins if pin and pin!='Printing' and (pin in groups or pin=='PC'))
             required=Counter(reserve) | pinned
             space=5-sum(total for cat,total in required.items() if cat!='Printing')
             reserve['Printing']=max(reserve['Printing'],min(3,printers,space,cfg['requests'].get('Printing',5)))
@@ -196,12 +330,13 @@ class Engine:
             reserve['Printing']=max(1,5-reserve['Gaming'])
         if sum(reserve.values())>5:
             reserve={'Printing':int(active),'Gaming':2 if game else 0}
+        for c in list(reserve):
+            if c in groups:reserve[c]=min(reserve[c],len(pools[c]))
         slots=[None]*5
         used=Counter()
         def claim(c,i):
             slots[i]=c
             used[c]+=1
-        pins=cfg['pins'] if cfg['automatic'] else cfg['manual']
         for c in sorted(reserve,key=lambda c:(c!='Gaming',c)):
             choices=[i for i in range(5) if slots[i] is None]
             choices.sort(key=lambda i:(pins[i]!=c,self.prev[i]!=c,bool(pins[i]),i))
@@ -213,14 +348,29 @@ class Engine:
         def weight(c):return max(map(score,groups[c]))
         def rotate(cs):
             cs=sorted(cs)
-            return cs[tick%len(cs):]+cs[:tick%len(cs)] if cs else []
+            if not cs:return []
+            offset=self.category_turn%len(cs)
+            return cs[offset:]+cs[:offset]
         def demand(c):
-            return min(4 if c=='Gaming' else 5,cfg['requests'].get(c,5),max(x.want or 5 for x in groups[c]))
+            cap=min(4 if c=='Gaming' else 5,cfg['requests'].get(c,5),len(pools[c]),max(x.want or 5 for x in groups[c]))
+            if c=='Printing' and game:return reserve[c] or 1
+            return cap
         if cfg['automatic']:
-            for c in sorted(rotate([c for c in groups if any(x.note or x.data.get('attention_until',0)>now for x in groups[c])]),key=lambda c:-weight(c)):
+            def needs_panel(c):
+                return any(x.note or x.state=='Alert' or x.data.get('attention_until',0)>now
+                           or x.data.get('_banner') and x.data.get('back_until',0)>now for x in groups[c])
+
+            def notice_order(c):
+                # Acknowledged cards keep their reading window. Pending events share
+                # scarce positions with ongoing pressure and ordinary warnings.
+                reading=any(x.data.get('_ticket') in self.received for x in groups[c])
+                return not reading,-weight(c)
+
+            for c in sorted(rotate([c for c in groups if needs_panel(c)]),key=notice_order):
                 add(c,1)
         for i,c in enumerate(pins):
-            if not slots[i] and c and (c in groups or not cfg['automatic'] or c=='PC') and (c!='Gaming' or used[c]<4):
+            if cfg['automatic'] and game and c=='Printing' and used[c]>=max(1,reserve[c]):continue
+            if not slots[i] and c and c in groups and used[c]<len(pools[c]) and (c!='Gaming' or used[c]<4):
                 claim(c,i)
                 groups.setdefault(c,[Activity(c,'No signal','Unavailable')])
         if cfg['automatic']:
@@ -231,13 +381,13 @@ class Engine:
                 fg=['Printing']
                 if 'AI' in groups and not any(x.state in ATTENTION for x in groups['Printing']):
                     add('AI',1)
-            if not fg and 'AI' in groups and not any(x.cat=='Creation' for x in self.jobs.values()):
+            if not fg and 'AI' in groups and 'Creation' not in groups:
                 add('AI',1)
             if not fg and not active:
                 fg=[c for c in groups if c not in ('Personal','PC') and any(v.data.get('expand') for v in groups[c])]
             if not game and active and any(v.data.get('intro',0)>now for v in groups['Printing']):
                 fg=['Printing']+[c for c in fg if c!='Printing']
-            for c in fg:
+            for c in dict.fromkeys(fg):
                 cap=demand(c)
                 if c=='Gaming' and active and any(k not in ('Gaming','Printing',personal) for k in groups):
                     cap=min(cap,max(reserve[c],3))
@@ -261,7 +411,9 @@ class Engine:
         # Hold ordinary switches only while old allocations remain eligible.
         if (now-self.changed<t['hold'] and all(c in groups for c in self.prev)
             and all(self.prev.count(c)>=n for c,n in reserve.items())
-            and not any(x.note or x.front or x.data.get('intro',0)>now or x.data.get('attention_until',0)>now for v in groups.values() for x in v)
+            and all(self.prev.count(c)<=demand(c) for c in set(self.prev) if c!=personal)
+            and not (game and self.prev.count('Printing')>reserve['Printing'])
+            and not any(x.note or x.state=='Alert' or x.front or x.data.get('intro',0)>now or x.data.get('attention_until',0)>now for v in groups.values() for x in v)
             and pins==['']*5 and self.prev!=['Home']*5 and not (active and not game and self.prev.count('Printing')<slots.count('Printing'))):
             slots=self.prev
         if slots!=self.prev:
@@ -282,7 +434,10 @@ class Engine:
             elif first=='Printing':rgb=cfg['colors'].get(x.name,rgb)
         if not game and 'PC' in slots and any(x.state=='Alert' for x in groups['PC']) and not any(x.state in ATTENTION for x in groups.get('Printing',[])):
             rgb='#FF8240'
-        return Layout(slots,groups,rgb)
+        result=finalize(Layout(slots,groups,rgb),cfg,now,tick,self.previous_cards,pools)
+        self.previous_cards=result.cards
+        self.prev=result.slots[:]
+        return self.overlay.apply(result,cfg,now,self.physical)
 
 
 def night(cfg,hour):

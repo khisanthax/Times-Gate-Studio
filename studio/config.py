@@ -7,7 +7,8 @@ from .ai import HOME
 from .sources import existing
 from .runtime import PRINT_TYPES,PERSONAL_TYPES
 FILE=HOME/'studio.json'
-TYPES=PRINT_TYPES+PERSONAL_TYPES+['Uptime Kuma']+['AI bridge','Creative bridge','PC bridge']
+from . import frigate
+TYPES=PRINT_TYPES+PERSONAL_TYPES+[frigate.TYPE]+['Uptime Kuma']+['AI bridge','Creative bridge','PC bridge']
 
 def initial():
     c=defaults()
@@ -42,8 +43,9 @@ def check(c):
         c[section].setdefault('Infrastructure',defaults()[section]['Infrastructure'])
     for k in CATS:
         if not 1<=c['requests'][k]<=5 or not 0<=c['priority'].get(k,0)<=4:raise ValueError(k)
+    from .planner import pin_options
     for k in ('manual','pins'):
-        if len(c[k])!=5 or any(v not in CATS+('',) for v in c[k]):raise ValueError('Five slots required')
+        if len(c[k])!=5 or any(v not in CATS+('',)+tuple(pin_options(c)) for v in c[k]):raise ValueError('Five slots required')
     if not all(type(v)==int and 0<=v<=86400 for v in c['timing'].values()):raise ValueError('Invalid timer')
     if any(not isinstance(x,str) or not x for x in c['widgets']):raise ValueError('Widget list')
     if any(not isinstance(x,list) or not x or not all(isinstance(y,str) for y in x) for x in c['game_widgets'].values()):
@@ -59,6 +61,15 @@ def check(c):
     for name,s in c['services'].items():
         if not re.fullmatch('[A-Za-z0-9 _.-]{1,44}',name) or name.startswith('_') or name.endswith('.'):raise ValueError('Source name')
         if s['type'] not in TYPES or not 2<=s.get('period',10)<=86400:raise ValueError('Service interval')
+        if s['type']==frigate.TYPE:
+            frigate.validate(s)
+            if s['enabled']:
+                if sum(v.get('type')==frigate.TYPE and v.get('enabled',False) for v in c['services'].values())>1:
+                    raise ValueError('Only one active event feed')
+                if not any(v.get('type') in ('Home Assistant','HA Bambu','HA Weather','HA Calendar')
+                           and v.get('url','').rstrip('/')==s['url'].rstrip('/') for v in c['services'].values()):
+                    raise ValueError('Use the existing Home Assistant address')
+            continue
         if s['type']=='Uptime Kuma':
             from .kuma import validate
             validate(s)

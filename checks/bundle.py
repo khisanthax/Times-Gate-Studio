@@ -1,4 +1,4 @@
-"""Assemble and check the Windows and source archives after build.ps1."""
+"""Assemble and check the private Windows and source archives after build.ps1."""
 from pathlib import Path
 from hashlib import sha256
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -15,7 +15,7 @@ extras.extend(Path('browser') / name for name in (
 pictures = [Path('previews/Studio.png'), Path('previews/results.json')]
 pictures.extend(Path(f'previews/Matrix-{i}.png') for i in range(1, 7))
 pictures.extend(p for p in Path('previews/Familiars').glob('*') if p.suffix in ('.gif','.png','.json'))
-
+pictures.extend(p for p in Path('previews').glob('*.json') if p.name in ('cadence.json','five-test.json','full-frames.json'))
 source = [Path(name) for name in (
     'studio_app.py','gate.py','panels.py','setup.ps1','build.ps1','assets/studio.ico'
 )]
@@ -53,7 +53,7 @@ if __name__ == '__main__':
         dest = release / path
         dest.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(path, dest)
-    manifest = dict(version='0.10.2', python=sys.version.split()[0], exe_sha256=digest(exe),
+    manifest = dict(version='0.11.0', python=sys.version.split()[0], exe_sha256=digest(exe),
                     packages={name:version(name) for name in ['PySide6','shiboken6','Pillow','psutil','pywin32','pyinstaller','websockets']})
     (release / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     files = [exe, release / 'manifest.json', *(release / p for p in extras + pictures)]

@@ -53,7 +53,7 @@ def scenario(name,cfg=None,now=0):
     import copy
     c=copy.deepcopy(cfg or defaults())
     c.update(automatic=True,emergency=['safe'],pins=['']*5,dnd=False)
-    if name=='Pinned clock':c['pins'][4]='Personal'
+    if name=='Pinned clock':c['pins'][4]='Personal:Clock'
     if name=='Night mode':c.update(night=True,start=18,end=6)
     engine=Engine(c)
     for x in cases[name]:

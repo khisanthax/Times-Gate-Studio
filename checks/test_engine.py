@@ -42,7 +42,7 @@ class Rules(unittest.TestCase):
         self.assertNotIn('Gaming',e.layout(36).slots)
     def test_rotation(self):
         e=scenario('Game begins')
-        for c in CATS[2:7]:e.put(Activity(c,c),0)
+        for c in CATS[2:7]:e.put(Activity(c,c,data={'CPU':31} if c=='PC' else {}),0)
         slots=[e.layout(t).slots for t in range(0,120,15)]
         self.assertTrue(all(any(c in s for s in slots) for c in CATS[2:7]))
     def test_pins(self):

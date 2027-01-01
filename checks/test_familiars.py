@@ -211,15 +211,21 @@ class Output(unittest.TestCase):
             engine.focus(('AI',app) if app else None,now,set())
             layout=engine.layout(now)
             self.assertEqual(layout.slots[:3],['Printing']*3)
-            if app:self.assertEqual(layout.slots[3:],['AI']*2)
+            if app:
+                self.assertEqual([card.role for card in layout.cards if card.cat=='AI'],['status'])
+                self.assertEqual(layout.slots.count('Printing'),4)
             cards=plan(layout.groups['Printing'],layout.slots.count('Printing'),now//15,cfg,now)
             self.assertEqual([x.name for x,role in cards if role=='portrait'],sorted(names))
             if now==30:
                 original=payload(layout,cfg,now,12)[0]
             if now==45:
-                self.assertEqual(original,payload(layout,cfg,now,12)[0])
+                # One focus card frees a real, rotating fourth print view.
+                refreshed=payload(layout,cfg,now,12)[0]
+                self.assertEqual(original[:4],refreshed[:4])
+                self.assertNotEqual(original[4],refreshed[4])
                 later=payload(engine.layout(91),cfg,91,12)[0]
-                self.assertEqual([i for i in range(5) if original[i]!=later[i]],[4])
+                self.assertEqual(original[:4],later[:4])
+                self.assertNotEqual(original[4],later[4])
 
     def test_only_allocated_panels(self):
         cfg=defaults()
@@ -238,9 +244,11 @@ class Output(unittest.TestCase):
         count=slots.slots.count('Printing')
         self.assertGreaterEqual(count,2)
         roles=plan(slots.groups['Printing'],count,0,cfg,60)
-        self.assertEqual(roles[1][1],'diagnosis')
         self.assertEqual(roles[0][0].name,BAMBU)
-        self.assertEqual(roles[1][0].name,BAMBU)
+        self.assertEqual(len({x.name for x,role in roles if role=='portrait'}),5)
+        pair=plan([roles[0][0]],2,0,cfg,60)
+        self.assertEqual(pair[1][1],'diagnosis')
+        self.assertEqual(pair[1][0].name,BAMBU)
 
     def test_urgent_and_protection(self):
         cfg=defaults()

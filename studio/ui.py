@@ -7,7 +7,7 @@ from .core import *
 from .runtime import Live
 from .hud import render
 from .device import Link
-from .output import payload,presentation,output_due,output_period
+from .output import presentation,Delivery
 from .style import SHEET
 from .settings import Settings,button,label,box,combo,warning
 from .config import read,persist,FILE
@@ -56,10 +56,8 @@ class Studio(QMainWindow):
         self.live=Live(self.cfg)
         self.link=Link(testing=testing)
         self.encoder=ThreadPoolExecutor(1)
-        self.pending=None
+        self.delivery=Delivery()
         self.probing=None
-        self.last_override=False
-        self.refresh_at=0
         self.exiting=False
         self.record=None
         self.last_frame=-1
@@ -261,7 +259,6 @@ class Studio(QMainWindow):
                 if self.demo_name=='Night mode' and key in ('night','start','end'):continue
                 c[key]=value.copy() if isinstance(value,(list,dict)) else value
         self.engine.changed=-1e9
-        self.refresh_at=0
         self.record=None
     def laboratory(self):
         p=self.section()
@@ -406,7 +403,6 @@ class Studio(QMainWindow):
         self.page(0)
         self.last_frame=-1
         self.record=None
-        self.refresh_at=0
     def connect_device(self):
         if self.connected():
             self.link.halt.set()
@@ -424,7 +420,6 @@ class Studio(QMainWindow):
             self.page(3)
             return warning(self,'Simulation stays offline. Switch to live inputs first.')
         if QMessageBox.question(self,'Display output','Temporarily replace the current five screens and follow live activity? Disconnecting will reselect the saved whole-device preset. Custom backgrounds cannot be recovered. Use only with a restorable preset.',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
-            self.refresh_at=0
             self.link.start()
     def now(self):
         return time.monotonic()-self.base+self.delta if self.simulating else time.monotonic()
@@ -451,6 +446,9 @@ class Studio(QMainWindow):
         elif self.demo_name=='Alt-Tab' and now>=cfg['timing']['grace']:eng.drop('Gaming:Diablo IV')
         if self.simulating and self.demo_name=='Alt-Tab' and now<cfg['timing']['grace']:
             self.elapsed.setToolTip('Game retains its slots during the grace period.')
+        sending=bool(not self.simulating and self.connected() and not self.link.halt.is_set())
+        eng.output_mode(sending)
+        if sending:self.link.drain(eng)
         layout=eng.layout(now)
         hour=23 if self.simulating and self.demo_name=='Night mode' else time.localtime().tm_hour
         level,_=presentation(layout,cfg,hour)
@@ -461,7 +459,7 @@ class Studio(QMainWindow):
         self.frames=render(layout,cfg,now,phase)
         for i,(w,im,c) in enumerate(zip(self.images,self.frames,layout.slots)):
             w.setPixmap(pix(im,min(max(w.width()-6,110),206)))
-            self.names[i].setText('0'+str(i+1)+'   /   '+c)
+            self.names[i].setText('0'+str(i+1)+'   /   '+c+' · '+layout.cards[i].role)
         self.rgb.setText('●   '+str(level)+'%')
         self.rgb.setStyleSheet('color:'+layout.color+';font-weight:bold')
         if self.simulating:
@@ -472,10 +470,11 @@ class Studio(QMainWindow):
             self.elapsed.setText(f'Live inputs    {online} / {len(enabled)} connected')
         status='Display offline' if self.simulating and self.demo_name=='Display offline' else self.link.status
         self.status.setText(status+'    /    '+str(self.link.downloads)+' downloads' if self.link.sent else status)
+        self.status.setToolTip('Last link failure: '+self.link.recovery.last_error if self.link.recovery.last_error else '')
         if self.simulating and self.demo_name=='Display offline':
             self.status.setText('Simulated link loss  ·  preview continues')
         self.output.setText('Disconnect' if self.connected() else 'Retry restore' if self.link.restore else 'Display setup' if self.simulating else 'Connect display')
-        self.sidebar.setText(('Preview only' if self.simulating else status)+'\nVersion  0.10.2')
+        self.sidebar.setText(('Preview only' if self.simulating else status)+'\nVersion  0.11.0')
         if self.probing and self.probing.done():
             try:
                 info=self.probing.result()
@@ -483,16 +482,9 @@ class Studio(QMainWindow):
                 else:self.device_info.setText('Five screens · preset '+str(info[0][0][0])+' · brightness '+str(info[0][0][1])+'% · RGB '+str(info[1]['Brightness'])+'%')
             except (Exception,SystemExit):self.device_info.setText('No readback. Check LAN address and saved key.')
             self.probing=None
-        if not self.simulating and self.connected() and not self.link.halt.is_set():
-            if self.pending and self.pending.done():
-                self.link.desired=self.pending.result()
-                self.pending=None
-            if not self.pending and output_due(now,self.refresh_at,layout.override,self.last_override):
-                self.last_override=layout.override
-                output_cfg=dict(cfg,intensity=0) if self.link.stills_only else cfg
-                self.pending=self.encoder.submit(payload,layout,output_cfg,now,hour)
-                self.refresh_at=now+output_period(cfg)
-        else:self.pending=None
+        if sending:
+            self.delivery.tick(eng,self.link,self.encoder,layout,cfg,now,hour)
+        else:self.delivery=Delivery()
         signature=(eng.revision,tuple(layout.slots),int(now),self.width(),status)
         if self.record==signature:return
         force=not self.record or self.record[:2]!=signature[:2]

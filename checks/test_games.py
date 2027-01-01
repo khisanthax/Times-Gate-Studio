@@ -11,7 +11,9 @@ class Gaming(unittest.TestCase):
         e.focus(('Gaming','New'),0,{'New'})
         self.assertNotIn('Gaming',e.layout(4).slots)
         e.focus(('Gaming','New'),5,{'New'})
-        self.assertEqual(e.layout(5).slots.count('Gaming'),4)
+        # A process with no telemetry has just a session timer and foreground status.
+        self.assertEqual(e.layout(5).slots.count('Gaming'),2)
+        self.assertEqual({card.role for card in e.layout(5).cards if card.cat=='Gaming'},{'Session','game'})
         e.focus(None,6,set())
         self.assertNotIn('Gaming',e.layout(6).slots)
     def test_events(self):

@@ -97,11 +97,14 @@ class Settings(QDialog):
             spin(f,'Print floor', 'print_min',1,3)
             spin(f,'Game floor','protect',2,4)
             flag(f,'Do not disturb • mute ordinary notices','dnd')
+            from .planner import pin_options
+            choices=['']+list(CATS)+pin_options(cfg)
+            f.addRow(label('Category follows its rotation. Category:widget fixes one view.'))
             for i in range(5):
                 row=QHBoxLayout()
                 for key in ['pins','manual']:
-                    row.addWidget(combo(['']+list(CATS),cfg[key][i],lambda v,k=key,j=i:cfg[k].__setitem__(j,v)))
-                f.addRow('Auto pin / manual    '+str(i+1),row)
+                    row.addWidget(combo(choices,cfg[key][i],lambda v,k=key,j=i:cfg[k].__setitem__(j,v)))
+                f.addRow('Auto / manual    '+str(i+1),row)
             f=group(p,'Demand and priority   /   0 follows current activity')
             for cat in CATS:
                 row=QHBoxLayout()
@@ -246,7 +249,7 @@ class Settings(QDialog):
                 if source.get('type')=='Uptime Kuma':
                     if source.get('mode')!='metrics':return warning(self,'This route uses no metrics key.')
                     name='_kuma_'+home_key(source['url'])
-                if source.get('type') in ('Home Assistant','HA Calendar','HA Weather','HA Bambu'):
+                if source.get('type') in ('Home Assistant','HA Calendar','HA Weather','HA Bambu','Frigate snapshot'):
                     name=home_key(source['url'])
                 protect(name,token.strip())
         except Exception:warning(self,'Check service aliases and Windows account.')
@@ -264,6 +267,9 @@ class Settings(QDialog):
             t=self.source.currentText()
             sample=dict(type=t,enabled=False,period=5,url='http://127.0.0.1:7125')
             if t in PERSONAL_TYPES:sample.update(period=60)
+            if t=='Frigate snapshot':
+                from .frigate import sample as camera_template
+                sample=camera_template(rows)
             if t=='Uptime Kuma':sample.update(mode='metrics',url='http://127.0.0.1:3001',period=60,monitors=['*'],groups={},muted=[])
             if t=='SDCP':sample.update(url='ws://192.168.0.100:3030/websocket',period=15)
             if t=='Bambuddy':sample.update(id=1,period=8)

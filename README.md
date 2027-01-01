@@ -4,6 +4,8 @@ A Windows desktop dashboard for the **Divoom Times Gate II**. Studio renders fiv
 
 ![Five examples rendered from simulated activity, including a print job and a game sharing the display](docs/Five-panel-examples.png)
 
+[0.11.0 review and test results](docs/REVIEW-011.md) · [Screen atlas](docs/SCREEN-ALLOCATION-011.md) · [Recovery simulation](docs/allocation/delivery.png)
+
 ## Try it without the clock
 
 Use Windows 10/11 x64 with Python 3.13 x64. In PowerShell, from the repository root, run the following commands.
@@ -39,11 +41,13 @@ The allocator protects at least one panel for active printing and two for a reco
 3. Run `.\setup.ps1` in Windows PowerShell. Enter the clock address and its local token in the Windows credential dialog. Settings are stored under `%LOCALAPPDATA%\DivoomLAN` and `%LOCALAPPDATA%\TimesGateStudio`.
 4. Choose **Connect display**. The clock fetches images from a temporary local HTTP server on your PC. Use a trusted private network and keep the ports off the public internet. Use **Disconnect** to restore the preset.
 
-Start with still frames. Extended animated playback can stall on some units. A connection error can switch output to **Live stills** for the session. Sensor updates and animation playback run on separate timers.
+On a link error Studio falls back to fresh stills. After a stable period it automatically tests one animated panel and progressively restores eligible animations on scheduled refreshes. Quiet and still preferences take priority. See [recovery timing and diagnostics](docs/REVIEW-011.md).
 
 ## Integrations
 
 Configure your own endpoints under **Connections**. Studio can read Moonraker, Home Assistant (including ha-bambulab), resin printer feeds and Uptime Kuma. Bambu Cloud can stay enabled. The companion scripts in [browser](browser/) provide optional local activity signals. App focus alone cannot confirm a running job. The desktop client uses its own LAN adapter. The standalone `gate.py` hardware diagnostic additionally expects a matching local Codex MCP installation.
+
+For optional event snapshots, use the disabled Frigate template under Connections. It needs Home Assistant MQTT subscription access and object crops. See [snapshot behavior and outstanding checks](docs/REVIEW-011.md).
 
 ## Build and test
 
