@@ -79,6 +79,9 @@ class Engine:
         self.notice_turn=0
         self.received={}
         self.turn=0
+        self.faults={}
+        self.fault_focus=None
+        self.fault_at=0
         self.category_turn=0
         self.next_category=None
         self.next_turn=None
@@ -255,6 +258,22 @@ class Engine:
         else:
             self.drop('focus')
 
+    def printer_phase(self,rows,now,period):
+        """Restart only the protected portrait ring on a new incident, never on a poll."""
+        from .familiars import printer_id
+        faults={printer_id(x):(x.state,str(x.data.get('hms') or '')) for x in rows
+                if x.state in ('Error','Failed') or x.data.get('pose')=='HMS'
+                or x.data.get('protected') and x.state in ('Disconnected','Stale','Unavailable')}
+        fresh=[key for key,value in faults.items() if self.faults.get(key)!=value]
+        self.faults=faults
+        if not faults:
+            self.fault_focus=None
+            return None
+        if fresh or self.fault_focus not in faults:
+            self.fault_focus=(fresh or list(faults))[0]
+            self.fault_at=now
+        return self.fault_focus,max(0,int((now-self.fault_at)//period))
+
     def layout(self,now):
         cfg=self.cfg
         t=cfg['timing']
@@ -264,10 +283,7 @@ class Engine:
             from .output import output_period
             period=max(period,output_period(cfg))
         if self.next_turn is None:self.next_turn=now+period
-        # Keep the displaced detail on its current turn until a normal refresh restores it.
-        if self.overlay.active or self.overlay.restore:
-            self.next_turn=now+period
-            self.next_category=now+max(period,t['hold'])
+        # A snapshot owns only its slot. Printer and category turns continue.
         if now>=self.next_turn:
             # Never skip unseen jobs when the app slept or polling was delayed.
             self.turn+=1
@@ -434,10 +450,13 @@ class Engine:
             elif first=='Printing':rgb=cfg['colors'].get(x.name,rgb)
         if not game and 'PC' in slots and any(x.state=='Alert' for x in groups['PC']) and not any(x.state in ATTENTION for x in groups.get('Printing',[])):
             rgb='#FF8240'
-        result=finalize(Layout(slots,groups,rgb),cfg,now,tick,self.previous_cards,pools)
+        protected=groups.get('Printing',()) if game and slots.count('Printing')==1 else ()
+        phase=self.printer_phase(protected,now,period)
+        result=finalize(Layout(slots,groups,rgb),cfg,now,tick,self.previous_cards,pools,phase)
+        visible=self.overlay.apply(result,cfg,now,self.physical,pools,self.previous_cards)
         self.previous_cards=result.cards
         self.prev=result.slots[:]
-        return self.overlay.apply(result,cfg,now,self.physical)
+        return visible
 
 
 def night(cfg,hour):

@@ -1,6 +1,10 @@
-# Times Gate Studio 0.11.0 · screen review
+# Times Gate Studio 0.11.1 · screen review
 
-[Recovery, camera snapshots and regression results](REVIEW-011.md)
+[0.11.1 checks and camera options](REVIEW-0111.md) · [0.11.0 recovery baseline](REVIEW-011.md)
+
+![Five LCDs during a game, camera notification, printer error and restoration](allocation/audit111.png)
+
+The audit strip uses native 128 × 128 tiles. In the fourth row the affected printer replaces the healthy portrait on LCD 3. The game keeps its cards and the synthetic camera alert stays on LCD 5. LCD 3 continues alternating during the alert and after LCD 5 returns to its regular widget. These are simulated planner samples. The hardware sends only eligible scheduled frames.
 
 **Offline candidate for Windows.** The five-screen preview and worker use the same card selection. The device continues to use the existing LAN worker, preset journal, native GIF and still-image controls.
 
@@ -30,7 +34,7 @@ The simulator fixtures use a 15-second turn with offline expiry. The full galler
 
 - A content turn, category change, telemetry sample, animation frame and transport update use separate clocks. The physical period has a 12-second floor. An interval of 24 seconds remains 24 seconds. The session setting lives outside the source tree. Emergency transitions keep their existing exception.
 - A connected session holds transient events in memory, even through a busy layout or temporary link failure. A ticket follows the event independently of a later poll. Downloads of all changed panels, or reuse of already fetched bytes for unchanged panels, provide best-effort delivery evidence. The UI starts the configured reading interval from that receipt. A 10-second notice can remain on the unit until a subsequent permitted transfer.
-- A download cannot verify decoded pixels. New assignments invalidate superseded work. A command already in flight may finish. The clock updates sequentially, so a swap cycle may briefly show an old and new copy. Studio orders transfers to vacate moved cards first where possible, retains the one-second settling delay and avoids blanking panels. A failure keeps the existing still-only fallback and reconnection path.
+- A download cannot verify decoded pixels. New assignments invalidate superseded work. A command already in flight may finish. The clock updates sequentially, so a swap cycle may briefly show an old and new copy. Studio orders transfers to vacate moved cards first where possible, retains the one-second settling delay and avoids blanking panels. A failure starts the existing still fallback and gradual resumption checks.
 - Pending notices rely on the running process. Fully occupied protected layouts and designated emergencies can defer them. The app cannot reconstruct messages that a source overwrote between polls. Ordinary simulator timers cannot verify a download.
 - The display has not been tested with this candidate. Verify animation, steady long-job playback, recovery and visible alert duration on hardware only after separate owner approval.
 
@@ -45,4 +49,4 @@ python -B -m checks.matrix
 python -B -m checks.screen_atlas
 ```
 
-The native app entry point and archive version are 0.11.0. The original atlas was captured with the preserved 0.10.2 sources before rebuilding the comparison. Simulator rendering, mocked delayed downloads and the packaged client are independent checks. See [the new allocation tests](../checks/test_allocation11.py), [planner](../studio/planner.py), [delivery scheduler](../studio/output.py) and [device worker](../studio/device.py).
+The native app entry point and archive version are 0.11.1. The original atlas was captured with the preserved 0.10.2 sources before rebuilding the comparison. Simulator rendering, mocked delayed downloads and the packaged client are independent checks. See [the new allocation tests](../checks/test_allocation11.py), [planner](../studio/planner.py), [delivery scheduler](../studio/output.py) and [device worker](../studio/device.py).

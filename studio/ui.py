@@ -474,7 +474,7 @@ class Studio(QMainWindow):
         if self.simulating and self.demo_name=='Display offline':
             self.status.setText('Simulated link loss  ·  preview continues')
         self.output.setText('Disconnect' if self.connected() else 'Retry restore' if self.link.restore else 'Display setup' if self.simulating else 'Connect display')
-        self.sidebar.setText(('Preview only' if self.simulating else status)+'\nVersion  0.11.0')
+        self.sidebar.setText(('Preview only' if self.simulating else status)+'\nVersion  0.11.1')
         if self.probing and self.probing.done():
             try:
                 info=self.probing.result()

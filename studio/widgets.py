@@ -35,7 +35,7 @@ def pixels(a):
     for j in range(3):
         x=(j*43+int(128*a.phase))%128
         a.d.line((x-12,38+j*9,x,38+j*9),fill=WHITE,width=1)
-    a.bottom('✦',a.c)
+    a.icon('spark',114,14,a.c)
 
 def personal(a,rows,name,step):
     cfg=a.cfg
@@ -172,7 +172,7 @@ def paint(a,card,rows,turn):
             elif data.get('progress') is not None:
                 a.dial(data['progress'],val(data['progress']*100,'%'),'PROGRESS')
             elif x.state in FINAL or x.state in ATTENTION:
-                a.label(64,59,'✓' if x.state=='Completed' else '!',53,'#55EEA9' if x.state=='Completed' else '#FF984F')
+                a.icon('complete' if x.state=='Completed' else 'warning',59,38,'#55EEA9' if x.state=='Completed' else '#FF984F')
             else:glow(a)
             if data.get('stage') and int(a.now//4)%2:a.bottom(data['stage'],a.c)
             else:a.bottom(x.state,a.c)

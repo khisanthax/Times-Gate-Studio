@@ -14,6 +14,8 @@ Count from left to right as you face the clock. Each panel renders one 128 × 12
 - **Infrastructure** groups affected Uptime Kuma monitors. Maintenance can suppress notices. Recovery releases space after the notification.
 - **Personal cards** fill remaining space. The clock can move when an activity needs a panel.
 
+- **Camera snapshots** use a single temporary slot. Other widgets continue to rotate. During a game, a new printer error takes the protected printer portrait on the next plan. The printer panel alternates healthy and unresolved jobs afterward. [See the sequence](allocation/audit111.png).
+
 ## Timing
 
 The default profile waits five seconds for foreground activation, holds ordinary layouts for 15 seconds and rotates printer detail every 15 seconds. A print start can take 20 seconds of detail, a completion can celebrate for 30 seconds and an ordinary notification lasts 10 seconds. Studio recalculates from current activity when a timer expires.

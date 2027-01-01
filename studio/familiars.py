@@ -182,7 +182,8 @@ def detail(a,x,kind):
         a.c=color
         a.top('Diagnostic')
         a.d.polygon([(12,23),(22,23),(34,45),(3,45)],outline=color,width=2)
-        a.label(18,37,'!',16,color)
+        a.d.line((18,29,18,36),fill=color,width=3)
+        a.d.ellipse((17,39,19,41),fill=color)
         caption={'HMS':'HMS fault','Change':'Filament','AMS':'Loading'}.get(select(x),x.state)
         a.label(79,32,caption.upper(),14,color,92)
         msg='Check link' if select(x)=='Offline' else d.get('reason') or d.get('feed') or 'Inspect printer'
@@ -227,11 +228,16 @@ def detail(a,x,kind):
             if d.get('chamber') is not None:thermal+='  Case '+val(d['chamber'],'°')
             a.bottom(thermal or x.state)
     elif kind=='model':
+        # Reserve separate strips for provenance, the machine and the job.
         if hasattr(d.get('thumb'),'width'):
-            im=d['thumb']
-            a.im.paste(im,((128-im.width)//2,62-im.height//2),im)
+            im=d['thumb'].convert('RGBA')
+            im.thumbnail((112,76),Image.Resampling.LANCZOS)
+            a.im.paste(im,((128-im.width)//2,58-im.height//2),im)
         else:a.machine()
-        a.bottom(d.get('job') or x.name)
+        if d.get('job'):
+            a.d.rectangle((3,96,124,107),fill='#06101D')
+            a.label(64,101,d['job'],10,SOFT,116)
+        a.bottom(x.name,a.c)
     elif kind=='material':
         a.label(64,36,'MATERIAL',10,a.c)
         material=d.get('material') or d.get('feed') or ('AMS' if 'ams' in d else val(d.get('grams'),' g'))
@@ -294,7 +300,7 @@ def details(x):
     return kinds+[role for role in order if available[role]]
 
 
-def plan(rows,n,step,cfg,now):
+def plan(rows,n,step,cfg,now,phase=None):
     """Use a fixed candidate ring for the entire turn, independent of append count."""
     from .core import ATTENTION,ACTIVE
     if n<1 or not rows:return []
@@ -313,6 +319,11 @@ def plan(rows,n,step,cfg,now):
         return q[offset:]+q[:offset]
 
     if n==1:
+        if phase:
+            focus,step=phase
+            # Start with the new incident, then alternate healthy and urgent turns.
+            urgent.sort(key=lambda x:printer_id(x)!=focus)
+            if urgent and not others:return [(rotate(urgent,step)[0],'portrait')]
         if urgent and others:
             pool=urgent if step%2==0 else others
             return [(rotate(pool,step//2)[0],'portrait')]

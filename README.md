@@ -4,7 +4,7 @@ A Windows desktop dashboard for the **Divoom Times Gate II**. Studio renders fiv
 
 ![Five examples rendered from simulated activity, including a print job and a game sharing the display](docs/Five-panel-examples.png)
 
-[0.11.0 review and test results](docs/REVIEW-011.md) · [Screen atlas](docs/SCREEN-ALLOCATION-011.md) · [Recovery simulation](docs/allocation/delivery.png)
+[0.11.1 changes, tests and open hardware checks](docs/REVIEW-0111.md) · [Screen atlas](docs/SCREEN-ALLOCATION-011.md) · [Gaming, printer fault and camera sequence](docs/allocation/audit111.png)
 
 ## Try it without the clock
 

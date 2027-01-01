@@ -19,7 +19,8 @@ def sample(services):
     ha=next((v['url'] for v in services.values() if v.get('type') in
              ('Home Assistant','HA Bambu','HA Weather','HA Calendar') and v.get('enabled')), 'http://127.0.0.1:8123')
     return dict(type=TYPE,url=ha,enabled=False,topic='frigate/events',cameras={'demo_cam':'GATE 01'},
-                zones={'demo_cam':['entry']},labels=['person'],score=.75,cooldown=60,repeat=300,hold=10)
+                zones={'demo_cam':['entry']},labels=['person'],score=.75,cooldown=60,repeat=300,hold=10,
+                label_cooldowns={},camera_priority={},zone_priority={},encounters={},encounter_seconds=3)
 
 
 def validate(s):
@@ -39,6 +40,20 @@ def validate(s):
     for items in [s['labels'],*s['zones'].values()]:
         if type(items)!=list or len(items)>64 or not all(type(v)==str and re.fullmatch(NAME,v) for v in items):raise ValueError('Check object or zone filter')
     if not s['labels'] or type(s['score']) not in (float,int) or not 0<=s['score']<=1:raise ValueError('Check detection score')
+    def numbers(mapping,allowed,maximum):
+        if (type(mapping)!=dict or set(mapping)-set(allowed) or
+            any(type(v)!=int or not 0<=v<=maximum for v in mapping.values())):
+            raise ValueError('Invalid Frigate override')
+    numbers(s.get('label_cooldowns',{}),s['labels'],3600)
+    numbers(s.get('camera_priority',{}),cameras,100)
+    weights=s.get('zone_priority',{})
+    if type(weights)!=dict or set(weights)-set(cameras):raise ValueError('Check zone priorities')
+    for cam,table in weights.items():numbers(table,s['zones'].get(cam,()),100)
+    links=s.get('encounters',{})
+    window=s.get('encounter_seconds',3)
+    if (type(links)!=dict or set(links)-set(cameras) or
+        any(type(g)!=str or not re.fullmatch(NAME,g) for g in links.values()) or
+        type(window)!=int or not 1<=window<=10):raise ValueError('Check overlapping cameras')
     for k,minimum in [('cooldown',1),('repeat',1),('hold',1)]:
         if type(s[k])!=int or not minimum<=s[k]<=3600:raise ValueError('Check camera timing')
 
@@ -50,6 +65,8 @@ class Event:
     label:str
     confidence:float
     stamp:float
+    zones:tuple=()
+    new:bool=False
 
 
 def parse(packet,s,wall):
@@ -68,13 +85,17 @@ def parse(packet,s,wall):
         previous=msg.get('before') or {}
         if previous.get('id',x['id'])!=x['id'] or previous.get('camera',cam)!=cam:return
         zones=s['zones'].get(cam,[])
-        if zones and not any(isinstance(x.get(k),list) and any(z in x[k] for z in zones) for k in ('entered_zones','current_zones')):return
         snap=x.get('snapshot') or {}
         t=snap.get('frame_time',x.get('frame_time'))
         score=snap.get('score',x.get('top_score',x.get('score')))
         if type(t) not in (float,int) or not -5<=wall-t<=MAX_AGE:return
         if type(score) not in (float,int) or not s['score']<=score<=1:return
-        return Event(x['id'],cam,x['label'],score,t)
+        matches=tuple(z for z in zones if any(isinstance(x.get(k),list) and z in x[k]
+                                             for k in ('entered_zones','current_zones')))
+        if zones and not matches:return
+        # The first usable snapshot often arrives on an update, after tracking started.
+        tracked=msg['type']=='new' or type(x.get('start_time')) in (float,int)
+        return Event(x['id'],cam,x['label'],score,t,matches,tracked)
     except (KeyError,TypeError,AttributeError,ValueError,OverflowError,RecursionError):return
 
 
@@ -144,8 +165,15 @@ def fingerprint(pic):
     return mask,pic.resize((8,8)).tobytes()
 
 
+@dataclass
+class Pending:
+    event:Event
+    failures:int=0
+    due:float=0
+
+
 class Filter:
-    """Single producer; hold only bounded metadata and low-resolution fingerprints."""
+    """Owned by the subscriber thread. Only the one offered crop can await a receipt."""
     def __init__(self,settings):
         validate(settings)
         self.cfg=settings
@@ -153,40 +181,114 @@ class Filter:
         self.pending=OrderedDict()
         self.cool={}
         self.recent=OrderedDict()
-        self.total=0
+        self.offered=None
+        self.paired=set()
         self.fetched=0
         self.repeated=0
+
+    def expire(self,now,wall):
+        for mapping in (self.seen,self.cool,self.recent):
+            for key,expiry in list(mapping.items()):
+                if expiry<=now:del mapping[key]
+        self.paired.intersection_update(old.code for old,_,_ in self.recent)
+        for code,row in list(self.pending.items()):
+            if wall-row.event.stamp>MAX_AGE:del self.pending[code]
+
+    def priority(self,event):
+        camera=self.cfg.get('camera_priority',{}).get(event.camera,0)
+        weights=self.cfg.get('zone_priority',{}).get(event.camera,{})
+        return camera+max((weights.get(z,0) for z in event.zones),default=0)
+
+    def encounter(self,a,b):
+        # Only explicitly linked overlapping views with a shared configured zone.
+        links=self.cfg.get('encounters',{})
+        return (a.camera!=b.camera and a.label==b.label and
+                links.get(a.camera) and links[a.camera]==links.get(b.camera) and
+                abs(a.stamp-b.stamp)<=self.cfg.get('encounter_seconds',3) and
+                bool(set(a.zones).intersection(b.zones)))
 
     def accept(self,msg,now,wall):
         event=parse(msg,self.cfg,wall)
         if not event:return
-        while self.seen and next(iter(self.seen.values()))<=now:self.seen.popitem(last=False)
-        if event.code in self.seen:return
+        self.expire(now,wall)
+        code=event.code
+        if code in self.seen or self.offered and self.offered[0].code==code:return
+        row=self.pending.get(code)
+        if row:
+            old=row.event
+            if (old.camera,old.label)!=(event.camera,event.label) or old.stamp>event.stamp:return
+            row.event=replace(event,new=event.new or old.new)
+            return
+        if not event.new and now<self.cool.get((event.camera,event.label),0) and any(
+                (old.camera,old.label,old.stamp)==(event.camera,event.label,event.stamp) for old,_,_ in self.recent):
+            return
+        self.enqueue(event)
+
+    def enqueue(self,event,due=0):
+        if len(self.pending)>=MAX_PENDING:
+            lowest=min(self.pending,key=lambda k:self.priority(self.pending[k].event))
+            if self.priority(event)<=self.priority(self.pending[lowest].event):return
+            del self.pending[lowest]
+        self.pending[event.code]=Pending(event,due=due)
+
+    def remember(self,event,now):
         self.seen[event.code]=now+max(300,self.cfg['repeat'])
         if len(self.seen)>2048:self.seen.popitem(last=False)
-        if now<self.cool.get(event.camera,0) or event.camera in self.pending:return
-        if len(self.pending)<MAX_PENDING:
-            self.pending[event.camera]=event
-            self.total+=1
 
-    def consume(self,fetch,now,wall):
-        while self.pending:
-            camera,event=self.pending.popitem(last=False)
-            if wall-event.stamp>MAX_AGE or now<self.cool.get(camera,0):continue
-            self.cool[camera]=now+self.cfg['cooldown']
+    def finish(self,delivered,now):
+        if not self.offered:return
+        event,mask,mini=self.offered
+        self.offered=None
+        if not delivered:
+            self.enqueue(event,now+2)
+            return
+        self.remember(event,now)
+        seconds=self.cfg.get('label_cooldowns',{}).get(event.label,self.cfg['cooldown'])
+        self.cool[event.camera,event.label]=now+seconds
+        self.recent[event,mask,mini]=now+self.cfg['repeat']
+        if len(self.recent)>64:self.recent.popitem(last=False)
+
+    def consume(self,fetch,now,wall,*,defer=False):
+        """One eligible pull per permit. Standalone consumers acknowledge on return."""
+        self.expire(now,wall)
+        if self.offered:return
+        for row in sorted(self.pending.values(),key=lambda r:-self.priority(r.event)):
+            event=row.event
+            if row.due>now:continue
+            # One-to-one only. Multiple plausible subjects in either view are ambiguous.
+            matches=[old for old,_,_ in self.recent if self.encounter(event,old)]
+            if len(matches)==1 and matches[0].code not in self.paired:
+                # Consume the single matching opportunity even when ambiguous. Otherwise
+                # removing one candidate would make its neighbor look unique next tick.
+                self.paired.add(matches[0].code)
+                if sum(bool(self.encounter(r.event,matches[0])) for r in self.pending.values())==1:
+                    self.remember(event,now)
+                    del self.pending[event.code]
+                    continue
+            if now<self.cool.get((event.camera,event.label),0):continue
             self.fetched+=1
-            crop=snapshot(fetch(event))
-            mask,mini=fingerprint(crop)
-            for k,expires in list(self.recent.items()):
-                if expires<=now:self.recent.pop(k)
-            for cam,old,patch in self.recent:
-                if cam!=camera:continue
-                if mini==patch or ((mask^old).bit_count()<=5 and sum(abs(v-q) for v,q in zip(mini,patch))<=len(mini)*6):
+            try:
+                crop=snapshot(fetch(event))
+                mask,mini=fingerprint(crop)
+                rgb=frame(crop,self.cfg['cameras'][event.camera],event.label,event.confidence,event.stamp).tobytes()
+            except Exception:
+                row.failures+=1
+                if row.failures>=3:del self.pending[event.code]
+                else:row.due=now+2**row.failures
+                raise
+            del self.pending[event.code]
+            for old,prior,patch in self.recent:
+                if (old.camera,old.label)!=(event.camera,event.label):continue
+                # Similar pixels alone cannot identify a different tracked object.
+                if event.new or old.stamp!=event.stamp:continue
+                if mini==patch or ((mask^prior).bit_count()<=5 and sum(abs(v-q) for v,q in zip(mini,patch))<=len(mini)*6):
                     self.repeated+=1
-                    return None
-            self.recent[camera,mask,mini]=now+self.cfg['repeat']
-            if len(self.recent)>64:self.recent.popitem(last=False)
-            return event,frame(crop,self.cfg['cameras'][camera],event.label,event.confidence,event.stamp).tobytes()
+                    self.remember(event,now)
+                    return
+            self.offered=event,mask,mini
+            if not defer:self.finish(True,now)
+            return event,rgb
+
 
 class Overlay:
     """One short-lived lease over the normal five-card plan. Never enters the alarm allocator."""
@@ -200,9 +302,16 @@ class Overlay:
         self.restore=False
         self.wanted=False
         self.until=0
+        self.receipt=None
 
-    def begin(self,event,rgb,now,hold=10):
+    def settle(self,ok):
+        callback,self.receipt=self.receipt,None
+        if callback:callback(ok)
+
+
+    def begin(self,event,rgb,now,hold=10,receipt=None):
         if self.active or self.restore or len(rgb)!=128*128*3:return False
+        self.receipt=receipt
         self.serial+=1
         self.active=(event,rgb,hold)
         self.until=now+MAX_AGE
@@ -212,6 +321,7 @@ class Overlay:
     def confirm(self,ticket,at):
         if self.active and ticket==-2*self.serial and self.slot is not None and self.release_at is None:
             self.release_at=at+self.active[2]
+            self.settle(True)
         elif self.restore and ticket==1-2*self.serial:
             self.restore=False
             self.slot=None
@@ -219,6 +329,7 @@ class Overlay:
             self.ready_at=at
 
     def clear(self):
+        self.settle(False)
         self.active=None
         self.restore=False
         self.slot=self.displaced=self.release_at=None
@@ -239,37 +350,58 @@ class Overlay:
         order=('Personal','PC','Productivity','Creation','AI','Gaming','Printing')
         return min(slots,key=lambda i:(order.index(layout.cards[i].cat),-i)) if slots else None
 
-    def apply(self,layout,cfg,now,physical):
-        from .planner import Card,Record,validate
+    def apply(self,layout,cfg,now,physical,pools=None,previous=()):
+        from .planner import Card,Record,validate,freeze
         pos=self.pick(layout,cfg)
-        self.wanted=pos is not None and not self.active and not self.restore
+        self.wanted=pos is not None and self.active is None and not self.restore
         if not (self.active or self.restore):return layout
         if cfg['dnd'] or not cfg['enabled'].get('Home',True):
             self.clear()
             return layout
         if layout.override:return layout
+        returning=self.restore
         if self.active and (self.release_at is not None and self.release_at<=now or
                             self.release_at is None and now>=self.until):
+            self.settle(False)
             self.active=None
-            self.restore=physical and self.slot is not None
+            returning=self.slot is not None
+            self.restore=physical and returning
         cards=list(layout.cards)
-        if self.restore:
-            # Recompute the dashboard from current activity. Keep a restoration barrier
-            # until the next regular batch replaces the photo, even if the job ended.
-            c=cards[self.slot]
-            if c.ticket:return layout
-            cards[self.slot]=replace(c,ticket=1-2*self.serial)
-            return replace(layout,cards=tuple(cards))
-        if not self.active or pos is None:return layout
+        if returning:
+            # Resolve only the displaced widget against live candidates. Never replay an
+            # old card over newly protected work or roll back other slots' turn counters.
+            i=self.slot
+            c=cards[i]
+            if (self.displaced and self.displaced[0]==c.cat=='Personal' and pos==i and
+                    all(v.identity!=self.displaced for v in cards)):
+                for row,role,entity,key in (pools or {}).get(c.cat,()):
+                    if (c.cat,entity,key,role)==self.displaced and not row.note:
+                        rec=Record(row.cat,row.name,row.state,row.key,freeze(row.data),row.since,row.note,row.front)
+                        cards[i]=c=Card(c.cat,entity,key,role,rec)
+                        break
+            if physical:
+                if c.ticket:return layout
+                cards[i]=replace(c,ticket=1-2*self.serial)
+            else:self.slot=self.displaced=None
+            return replace(layout,cards=validate(tuple(cards),False))
+        if not self.active:return layout
         if self.slot is not None and self.slot!=pos:
             # Don't move the same photo to another LCD on a priority switch.
+            self.settle(False)
             self.active=None
             self.restore=physical
+            if not physical:self.slot=self.displaced=None
             return layout
+        if pos is None:return layout
         event,pixels,hold=self.active
         self.slot=pos
-        if self.displaced is None:self.displaced=cards[pos].identity
-        if not physical and self.release_at is None:self.release_at=now+hold
+        if self.displaced is None:
+            # Capture what occupied the LCD before this tick, even at a turn boundary.
+            last=previous[pos] if len(previous)==5 else cards[pos]
+            self.displaced=last.identity if last.cat==cards[pos].cat else cards[pos].identity
+        if not physical and self.release_at is None:
+            self.release_at=now+hold
+            self.settle(True)
         # Opaque session identity; no raw MQTT identifier or camera name in display history.
         uid='snapshot:'+str(self.serial)
         record=Record('Home','Frigate','Detected',uid,MappingProxyType({'pixels':pixels}),now,True,False)
@@ -356,6 +488,7 @@ class Subscriber:
         self.stop=threading.Event()
         self.permit=threading.Event()
         self.inbox=Queue(maxsize=1)
+        self.receipts=Queue(maxsize=1)
         self.thread=threading.Thread(target=self.run,daemon=True,name='Studio event subscriber')
 
     def run(self):
@@ -371,34 +504,45 @@ class Subscriber:
                     while not self.stop.is_set():
                         try:
                             msg=json.loads(ws.recv(timeout=.4))
-                            if msg.get('id')==1 and msg.get('type')=='event' and self.permit.is_set():
+                            if msg.get('id')==1 and msg.get('type')=='event':
                                 self.rules.accept(msg['event'],time.monotonic(),time.time())
                         except TimeoutError:pass
-                        if not self.permit.is_set():
-                            self.rules.pending.clear()
-                            continue
-                        if self.inbox.empty() and self.rules.pending:
-                            try:
-                                found=self.rules.consume(lambda ev:event_image(s['url'],key,ev),time.monotonic(),time.time())
-                                self.status='Connected / events'
-                                if found and self.permit.is_set() and not self.stop.is_set():
-                                    self.inbox.put_nowait(found)
-                                    self.permit.clear()
-                            except Exception:
-                                self.status='Crop unavailable'
+                        self.service(key)
             except Exception:
                 self.status='Event feed offline'
                 if self.stop.wait(delay):return
                 delay=min(60,delay*2)
 
+    def service(self,key):
+        """Drain display receipts even while an overlay owns the slot."""
+        from queue import Empty
+        s=self.rules.cfg
+        now,wall=time.monotonic(),time.time()
+        try:self.rules.finish(self.receipts.get_nowait(),now)
+        except Empty:pass
+        self.rules.expire(now,wall)
+        if not self.permit.is_set() or self.stop.is_set() or self.rules.offered:return
+        if self.inbox.empty() and self.rules.pending:
+            try:
+                found=self.rules.consume(lambda ev:event_image(s['url'],key,ev),now,wall,defer=True)
+                self.status='Connected / events'
+                if found:
+                    if self.permit.is_set() and not self.stop.is_set() and time.time()-found[0].stamp<=MAX_AGE:
+                        self.permit.clear()
+                        self.inbox.put_nowait(found)
+                    else:self.rules.finish(False,time.monotonic())
+            except Exception:
+                self.status='Crop unavailable'
+
     def pulse(self,engine,now):
         from queue import Empty
         view=engine.overlay
-        if not view.wanted:
-            self.permit.clear()
+        if not view.wanted:self.permit.clear()
+        try:item,rgb=self.inbox.get_nowait()
+        except Empty:
+            if view.wanted:self.permit.set()
             return
-        try:
-            item,rgb=self.inbox.get_nowait()
-            if time.time()-item.stamp<=MAX_AGE:
-                view.begin(item,rgb,now,self.rules.cfg['hold'])
-        except Empty:self.permit.set()
+        self.permit.clear()
+        if not view.wanted or time.time()-item.stamp>MAX_AGE or not view.begin(
+                item,rgb,now,self.rules.cfg['hold'],self.receipts.put_nowait):
+            self.receipts.put_nowait(False)

@@ -63,6 +63,24 @@ class Art:
         self.label(7,12,str(s).upper(),12,self.c,91,'lm')
     def bottom(self,s,col=SOFT):
         self.label(64,114,s,13,col,116)
+    def icon(self,kind,y,size,color):
+        # Draw in LCD coordinates so symbols do not depend on the Windows font.
+        r=size//2
+        x=64
+        w=max(2,size//7)
+        if kind=='complete':
+            self.d.line([(x-r,y),(x-r//4,y+r*2//3),(x+r,y-r*2//3)],fill=color,width=w,joint='curve')
+        elif kind=='offline':
+            for side in (-1,1):
+                self.d.line((x-r,y-side*r,x+r,y+side*r),fill=color,width=w)
+        elif kind=='spark':
+            self.d.polygon([(x+dx,y+dy) for dx,dy in
+                            [(0,-r),(2,-2),(r,0),(2,2),(0,r),(-2,2),(-r,0),(-2,-2)]],fill=color)
+        elif kind=='warning':
+            self.d.rounded_rectangle((x-w//2,y-r,x+w//2,y+r//3),w//2,fill=color)
+            self.d.ellipse((x-w//2,y+r-w,x+w//2,y+r),fill=color)
+        else:raise ValueError('Unknown status icon')
+
     def dial(self,n,title,caption):
         for a in range(132,410,6):
             theta=a*pi/180
@@ -142,13 +160,13 @@ def printing(a,x):
         a.bottom(('Printing  '+val(100*p,'%')) if p is not None else state)
         return
     if state in ('Stale','Disconnected','Unavailable','No data'):
-        a.label(64,61,'×',44,SOFT)
+        a.icon('offline',61,28,SOFT)
         a.bottom(state)
     elif state in ATTENTION or state=='Completed':
         alert='#42E596' if state=='Completed' else '#FF4365' if state=='Error' else '#FFAB45'
         radius=int(25+6*a.phase)
         a.d.ellipse((64-radius,55-radius,64+radius,55+radius),outline=alert,width=3)
-        a.label(64,54,'✓' if state=='Completed' else '!',32,alert)
+        a.icon('complete' if state=='Completed' else 'warning',55,26,alert)
         a.label(64,94,state.upper(),14,alert)
         a.bottom(data.get('reason') or data.get('feed') or data.get('job'))
     else:
@@ -177,7 +195,8 @@ def render(layout,cfg,now,phase=0,printer_only=False):
         a.printing='Printing' in layout.slots
         if layout.override:
             a.top('EMERGENCY')
-            a.label(64,58,'!' if i in (0,4) else x.name,42,WHITE,122)
+            if i in (0,4):a.icon('warning',58,34,WHITE)
+            else:a.label(64,58,x.name,42,WHITE,122)
             a.d.line((0,94,127,94),fill=color,width=4+int(phase*4))
             a.bottom('HOME ALERT')
         elif card.role=='snapshot':

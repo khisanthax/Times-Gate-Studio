@@ -187,7 +187,7 @@ def candidates(groups,cfg,turn,now,pins):
                 offer(x,'status')
     return pools
 
-def assign(groups,requested,cfg,now,turn,previous=(),override=False,pools=None):
+def assign(groups,requested,cfg,now,turn,previous=(),override=False,pools=None,phase=None):
     """Consume category budgets. Reserve exact matches first, then maximize retained positions."""
     views={}
     def snapshot(x):
@@ -215,7 +215,7 @@ def assign(groups,requested,cfg,now,turn,previous=(),override=False,pools=None):
     for i,pin in enumerate(pins):
         cat,role=split_pin(pin)
         if not role or requested[i]!=cat:continue
-        if cat=='Printing' and requested.count(cat)==1 and len(groups[cat])>1:
+        if cat=='Printing' and requested.count(cat)==1 and (phase or len(groups[cat])>1):
             # A mode pin must not freeze the source of the protected gaming portrait.
             continue
         if cat=='PC' and requested.count(cat)==1 and any(x.state=='Alert' for x in groups[cat]) and role!='Health':
@@ -240,7 +240,7 @@ def assign(groups,requested,cfg,now,turn,previous=(),override=False,pools=None):
         options=pools[cat]
         if cat=='Printing':
             options=[(r,role,'fleet','aggregate') if role=='fleet' else (r,role,r.name,r.key or r.name)
-                     for r,role in familiars.plan(rows,cap,turn,cfg,now)]
+                     for r,role in familiars.plan(rows,cap,turn,cfg,now,phase)]
             if cap>1:options+=pools[cat]
         elif cat=='Personal':
             idle=[v for v in options if v[1] in cfg['widgets']]
@@ -294,14 +294,14 @@ def validate(cards,override):
     return cards
 
 
-def finalize(layout,cfg,now,turn,previous=(),pools=None):
+def finalize(layout,cfg,now,turn,previous=(),pools=None,phase=None):
     if layout.cards:
         if tuple(layout.slots)!=tuple(c.cat for c in layout.cards):raise ValueError('Mismatched slots')
         validate(layout.cards,layout.override)
         return layout
     if 'Personal' not in layout.groups and not layout.override:
         layout=replace(layout,groups=dict(layout.groups,Personal=[Activity('Personal','Idle')]))
-    cards=validate(assign(layout.groups,layout.slots,cfg,now,turn,previous,layout.override,pools),layout.override)
+    cards=validate(assign(layout.groups,layout.slots,cfg,now,turn,previous,layout.override,pools,phase),layout.override)
     # Freeze background rows too: the fleet overview and personal cards use them.
     known={(v.cat,v.item.key):v.item for v in cards}
     def record(x):

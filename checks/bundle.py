@@ -53,7 +53,7 @@ if __name__ == '__main__':
         dest = release / path
         dest.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(path, dest)
-    manifest = dict(version='0.11.0', python=sys.version.split()[0], exe_sha256=digest(exe),
+    manifest = dict(version='0.11.1', python=sys.version.split()[0], exe_sha256=digest(exe),
                     packages={name:version(name) for name in ['PySide6','shiboken6','Pillow','psutil','pywin32','pyinstaller','websockets']})
     (release / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     files = [exe, release / 'manifest.json', *(release / p for p in extras + pictures)]

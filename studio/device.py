@@ -108,7 +108,8 @@ def transfer_order(displayed,cards):
         occupied={displayed[j] for j in waiting if displayed[j] is not None}
         def cost(i):
             moving=cards[i].meaning!=displayed[i] and cards[i].meaning in occupied
-            return moving,not cards[i].ticket,i
+            fault=getattr(cards[i],'cat',None)=='Printing' and cards[i].role=='portrait' and cards[i].item.state in ('Error','Failed')
+            return moving,not fault,not cards[i].ticket,i
         index=min(waiting,key=cost)
         order.append(index)
         waiting.remove(index)
